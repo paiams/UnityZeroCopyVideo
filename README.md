@@ -2,43 +2,62 @@
 
 # UnityZeroCopyVideo
 
-**MIT open-source Unity 6 Zero-Copy Multi-Stream Decoder Backend for external camera, drone, robot, and custom network SDKs**
+**MIT open-source Unity 6 zero-copy multi-stream video decoder backend for external camera, drone, robot, and custom network SDKs.**
 
-[![Status](https://img.shields.io/badge/status-M4%20Stage%202%20CTest--verified-brightgreen?style=flat-square)](#roadmap)
-[![Graphics](https://img.shields.io/badge/Graphics-D3D12%20(Verified)%20%7C%20Vulkan%20(CTest--verified)%20%7C%20Metal-5C2D91?style=flat-square)](#roadmap)
-[![FFmpeg](https://img.shields.io/badge/FFmpeg-8.1%20LGPL-007808?style=flat-square)](#architecture)
-[![Unity](https://img.shields.io/badge/Unity-6000.0%2B-000000?style=flat-square)](#quickstart)
-[![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](#license)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](#license)
+[![Unity: 6000.0+](https://img.shields.io/badge/Unity-6000.0%2B-000000?style=flat-square&logo=unity&logoColor=white)](#quick-start)
+[![C ABI: v1](https://img.shields.io/badge/C%20ABI-v1-2EA44F?style=flat-square)](native/include/uzcv_api.h)
+[![Backends: D3D12 · Vulkan · Metal](https://img.shields.io/badge/Backends-D3D12%20%C2%B7%20Vulkan%20%C2%B7%20Metal-5C2D91?style=flat-square)](#backend-support)
 
-**English** · [한국어](README.ko.md)
+**English** | [한국어](README.ko.md)
+
+[Why](#why-unityzerocopyvideo) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Backends](#backend-support) · [Build & Test](#build-and-test) · [Roadmap](#roadmap)
 
 </div>
 
 ---
 
-## What It Is (and What It Is Not)
+## Why UnityZeroCopyVideo?
 
-`UnityZeroCopyVideo` is **not** a generic media player. It is an **MIT open-source Unity 6 zero-copy multi-stream decoder backend**—a lightweight native building block for external camera, drone, robotics, telemetry, and custom network SDKs that need to push raw Annex-B H.264/HEVC bitstreams straight into Unity GPU textures with minimal render-thread and CPU overhead.
+`UnityZeroCopyVideo` is a lightweight native decoder backend for Unity 6 that pushes raw Annex-B H.264/HEVC bitstreams straight into Unity GPU textures with minimal render-thread and CPU overhead.
 
-### Core Differentiators
+- **Zero-Copy GPU NV12**: Verified Unity 6 + Windows Direct3D 12 zero-copy via `D3D12VA` and `CUDA–D3D12 Interop` (dynamic `nvcuda.dll` loading, zero CUDA SDK redistribution required), with automatic CPU-staged NV12 fallback when hardware interop is unavailable.
+- **First-Class `uzcv_push_packet`**: Push raw Annex-B H.264/HEVC elementary packets directly from any background SDK thread via `uzcv_push_packet` (C/C++) or `ZeroCopyVideoStream.PushPacket(IntPtr, ...)` (C#) — no remuxing, no local loopback server.
+- **Dynamic `1..N` Multi-Stream**: Manage arbitrary concurrent `uzcv_stream_t` handles inside a single native engine with bounded low-latency frame queues and non-blocking, fence-driven D3D12 slot retirement.
+- **Exposed Y/UV Textures + Color-Space Metadata**: Directly exposes `YTexture` (`TextureFormat.R8`), `UVTexture` (`TextureFormat.RG16`), and per-stream color-space metadata (`BT.709` / `BT.601` / `BT.2020`, `Limited` / `Full` range) for [`NV12Decode.hlsl`](packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl), `DualFisheyeSkybox`, and custom URP/HDRP shaders.
 
-- **First-class raw Annex-B packet push**: Feed H.264/HEVC elementary packets directly from any background SDK thread via `uzcv_push_packet` (C/C++) or `ZeroCopyVideoStream.PushPacket(IntPtr, ...)` (C#)—no remuxing, no local loopback server.
-- **Dynamic `1..N` concurrent streams**: Manage arbitrary concurrent `uzcv_stream_t` handles inside a single native engine with bounded low-latency frame queues and non-blocking, fence-driven D3D12 slot retirement.
-- **Verified Unity 6 + Windows D3D12 zero-copy**: Hardware decoding via `D3D12VA` and `CUDA–D3D12 Interop` (with dynamic `nvcuda.dll` loading, zero CUDA SDK redistribution required) plus automatic fallback to CPU-staged NV12 when hardware interop is unavailable.
-- **Shader-ready NV12 plane & metadata exposure**: Directly exposes `YTexture` (`TextureFormat.R8`), `UVTexture` (`TextureFormat.RG16`), and per-stream color-space metadata (`BT.709` / `BT.601` / `BT.2020`, `Limited` / `Full` range) for custom shaders—[`NV12Decode.hlsl`](packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl), `DualFisheyeSkybox`, and URP/HDRP shader graphs.
+```mermaid
+flowchart LR
+    Src["External SDK / URL<br/>(Annex-B H.264 / HEVC)"] --> Push["uzcv_push_packet<br/>(Any Thread)"]
+    Push --> Dec["HW Decoder<br/>(NVDEC / D3D12VA / VideoToolbox)"]
+    Dec -->|"Zero-Copy"| ZC["GPU Zero-Copy NV12<br/>(CUDA / D3D12VA / CVMetalTextureCache)"]
+    Dec -.->|"Auto Fallback"| CPU["CPU-Staged NV12 / RGBA"]
+    ZC --> Tex["Unity R8 / RG16 Textures<br/>(YTexture + UVTexture)"]
+    CPU --> Tex
+    Tex --> Shader["Custom Shader<br/>(NV12Decode.hlsl / URP / HDRP)"]
+```
 
-### Non-Goals
-
-- **`uzcv_open_url` is an onboarding & verification adapter**: Built-in `libavformat` support (MP4 / RTSP / SRT / UDP / RTMP) exists so developers can verify zero-copy playback in 5 minutes without attaching camera hardware or an external SDK.
-- **Not a general-purpose media player**: This project intentionally omits audio decoding/mixing, A/V synchronization, timeline/seeking UI, subtitles, HLS/DASH adaptive bitrate streaming, and DRM.
+> [!NOTE]
+> **Non-Goals**: `UnityZeroCopyVideo` is a **decoder backend**, not a general-purpose media player.
+> - `uzcv_open_url` (`libavformat`: MP4 / RTSP / SRT / UDP / RTMP) is provided strictly as an **onboarding & verification adapter** so you can test zero-copy playback in 5 minutes without attaching camera hardware.
+> - Audio decoding/mixing, A/V synchronization, timeline/seeking UI, subtitles, HLS/DASH adaptive bitrate streaming, and DRM are intentionally out of scope.
 
 ---
 
-## Measured Benchmark (RTX 3080, 1080p 60fps H.264)
+## Benchmarks
 
 Measured with [`native/tests/uzcv_benchmark.cpp`](native/tests/uzcv_benchmark.cpp) (`--frames 180 --fps 60`) on **Intel Core i9-12900K (16C/24T) + NVIDIA GeForce RTX 3080 (Driver `32.0.16.2101`)**, Windows D3D12 + FFmpeg 8.1 LGPL.
 
-> **8-Stream Headline**: At **480 aggregate FPS** (8 × 1080p60), NV12 Zero-Copy achieves **0.00% frame drops**, **3.7× faster** `OnRenderEvent` upload than CPU-staged NV12 (**10.4× faster** than CPU-staged RGBA), and **3.0× / 11.1× lower** process CPU usage.
+### Headline: 8 × 1080p60 (480 Aggregate FPS)
+
+| Mode (8 Streams) | Aggregate FPS | Drop Rate | `OnRenderEvent` Avg (P95) | Process CPU (Core / Sys) | vs. Zero-Copy |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **NV12 Zero-Copy ON** (`CUDA–D3D12`) | **479.76** | **0.00%** | **0.68 ms (1.15 ms)** | **21.34% (0.89%)** | **Baseline** |
+| **NV12 CPU-Staged** (`enable_zero_copy=0`) | 478.10 | 0.28% | 2.48 ms (3.05 ms) | 63.99% (2.67%) | `3.7×` slower upload · `3.0×` higher CPU |
+| **RGBA CPU-Staged** (`enable_zero_copy=0`) | 406.92 | 14.93% | 7.05 ms (9.69 ms) | 235.83% (9.83%) | `10.4×` slower upload · `11.1×` higher CPU |
+
+<details>
+<summary>Full 12-run 1080p60 matrix & reproduction commands</summary>
 
 | Mode | Streams | Aggregate FPS | Drop Rate | `OnRenderEvent` Avg (P95) | Process CPU (Core / Sys) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -55,9 +74,7 @@ Measured with [`native/tests/uzcv_benchmark.cpp`](native/tests/uzcv_benchmark.cp
 | | 4 | 239.71 | 0.00% | 2.79 ms (3.43 ms) | 94.68% (3.94%) |
 | | 8 | 406.92 | 14.93% | 7.05 ms (9.69 ms) | 235.83% (9.83%) |
 
-### Reproducing the Benchmark
-
-Build the native targets (see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)), then run `uzcv_benchmark` against any 1080p60 Annex-B H.264 bitstream:
+**Reproducing the Benchmark** (after building the native targets — see [Build & Test](#build-and-test) or [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)):
 
 ```powershell
 # NV12 Zero-Copy ON (CUDA-D3D12)
@@ -70,11 +87,13 @@ Build the native targets (see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)), t
 .\uzcv_benchmark.exe --h264 path\to\1080p60.h264 --streams 8 --frames 180 --fps 60 --format rgba --zero-copy 0 --backend auto
 ```
 
+</details>
+
 ---
 
-## Quickstart
+## Quick Start
 
-### Path A — Production SDK Integration (Raw Annex-B Push)
+### Path A — External SDK Integration (C# / C++ + Custom HLSL Shader)
 
 See the complete adapter sample in [`packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/`](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/README.md) ([`CustomSdkAdapterExample.cs`](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/CustomSdkAdapterExample.cs)).
 
@@ -126,60 +145,109 @@ int32_t on_sdk_packet(uzcv_stream_t stream, const uint8_t* data, size_t size, in
 }
 ```
 
-### Path B — 5-Minute Zero-Copy Onboarding (No Camera Hardware Required)
+### Path B — 5-Minute `UnitySample/` Multi-Stream Demo
 
 1. Open [`UnitySample/`](UnitySample/) in **Unity 6 (`6000.0+`)** on Windows (Direct3D 12).
 2. Open [`UnitySample/Assets/Scenes/MultiStreamSample.unity`](UnitySample/Assets/Scenes/MultiStreamSample.unity).
-3. Press **Play** to run **4 concurrent streams** out of the box:
+3. Press **Play** to run **4 concurrent streams** with no camera hardware required:
    - 3 raw Annex-B packet-push streams (`H.264 NV12`, `H.264 RGBA`, `HEVC NV12`)
    - 1 local MP4 stream via the `uzcv_open_url` onboarding adapter
 
 ---
 
-## Architecture
+## Backend Support
 
-See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, D3D12 slot retirement lifecycle, and CMake build/test instructions.
+| Backend | Platform | Zero-Copy Path | Fallback | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **Direct3D 12** | Windows x64 | `D3D12VA` & `CUDA–D3D12` | CPU-staged NV12 / RGBA | ✅ **Verified** (Unity 6 & native CTest on RTX 3080) |
+| **Vulkan** | Windows x64 | CUDA external memory (`VK_KHR_external_memory_win32`) | CPU-staged NV12 / RGBA | 🟡 **CTest-verified** on RTX 3080 · Unity Vulkan Player verification pending (requires `VK_KHR_external_memory_win32` on Unity's logical device) |
+| **Metal** | macOS & iOS | `VideoToolbox` + `CVMetalTextureCache` (NV12) | CPU-staged NV12 / RGBA | 🟠 **Implemented — unverified on hardware** (Windows x64 regression passed; Apple compile & GPU runtime pending) |
+| **Vulkan** | Linux / Android | `DMA-BUF` (`VK_KHR_external_memory_fd`) / `AHardwareBuffer` (`VK_ANDROID_external_memory_android_hardware_buffer`) | CPU-staged NV12 / RGBA | 🗓️ **Planned** (extending the same external-slot interface) |
 
-| Graphics backend | Zero-copy path | Verification |
-| :--- | :--- | :--- |
-| Direct3D 12 (Windows x64) | D3D12VA and CUDA–D3D12 | Unity 6 and native CTest |
-| Vulkan (Windows x64) | CUDA external memory via `VK_KHR_external_memory_win32`, with CPU-staged fallback | Native CTest on RTX 3080. Unity Vulkan Player verification is pending and requires the extension on Unity's logical device. |
-| Metal (macOS and iOS) | VideoToolbox and `CVMetalTextureCache` for NV12, with CPU-staged NV12/RGBA fallback | Implemented. Apple compilation and GPU runtime verification pending. |
-
-On Windows, configure with `-DUZCV_ENABLE_VULKAN=ON` and provide `VULKAN_INCLUDE_DIR` if CMake cannot find `vulkan/vulkan.h`. To build CUDA–Vulkan interop, enable `UZCV_ENABLE_CUDA_VULKAN` and point `CUDA_INCLUDE_DIR` to the directory containing `cuda.h`. The native `uzcv_vulkan_test` loads `vulkan-1.dll` at runtime and checks H.264 and HEVC NV12 GPU readback, CPU-staged fallback, and frame-safe resource retirement.
+For full architecture details, D3D12 fence-driven slot retirement, and Vulkan/Metal resource lifecycles, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 - **Public C ABI**: [`native/include/uzcv_api.h`](native/include/uzcv_api.h)
 - **UPM C# Runtime**: [`ZeroCopyVideoStream.cs`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoStream.cs), [`ZeroCopyVideoPlayer.cs`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoPlayer.cs), [`UzcvNative.cs`](packages/com.paiams.zerocopy-video/Runtime/UzcvNative.cs)
-- **Reusable NV12 Shader Include**: [`packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl`](packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl)
-- **Custom SDK Adapter Sample**: [`packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/README.md`](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/README.md)
+- **Reusable NV12 Shader Include**: [`NV12Decode.hlsl`](packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl)
+- **Custom SDK Adapter Sample**: [`Samples~/CustomSdkAdapter/README.md`](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/README.md)
 
-### Build for macOS and iOS
+---
 
-Use Xcode and an FFmpeg 8.1 build with VideoToolbox enabled for the target SDK and architecture. Run these commands from the repository root.
+## Build and Test
+
+All commands below are run from the repository root and require FFmpeg 8.1 development packages (`FFMPEG_ROOT`).
+
+<details>
+<summary>Windows x64 — CMake, D3D12 / CUDA / Vulkan & CTest</summary>
+
+Configure and build with Visual Studio 2022 x64 (`FFMPEG_ROOT` pointing to FFmpeg 8.1 shared dev package, `D3DX12_INCLUDE_DIR` pointing to the directory containing `d3dx12.h`):
+
+```powershell
+$build = Join-Path $env:TEMP 'uzcv-build'
+cmake -S native -B $build -G "Visual Studio 17 2022" -A x64 `
+  "-DFFMPEG_ROOT=C:/deps/ffmpeg-8.1-shared" "-DD3DX12_INCLUDE_DIR=C:/deps/d3dx12/include" `
+  -DUZCV_BUILD_TESTS=ON -DUZCV_ENABLE_CUDA_D3D12=OFF
+cmake --build $build --config Release
+ctest --test-dir $build -C Release --output-on-failure
+```
+
+- **CUDA–D3D12**: Pass `-DUZCV_ENABLE_CUDA_D3D12=ON` and `-DCUDA_INCLUDE_DIR=<path-to-cuda.h>` in a separate build directory, then run the same build and CTest commands.
+- **Vulkan & CUDA–Vulkan**: Pass `-DUZCV_ENABLE_VULKAN=ON` (and `-DVULKAN_INCLUDE_DIR=<path-to-vulkan-include>` if CMake cannot locate `vulkan/vulkan.h`). To enable CUDA–Vulkan interop, also pass `-DUZCV_ENABLE_CUDA_VULKAN=ON` and `-DCUDA_INCLUDE_DIR=<path-to-cuda.h>`. Run the Vulkan GPU test directly with:
+
+```powershell
+ctest --test-dir $build -C Release --output-on-failure -V -R '^uzcv_vulkan_test$'
+```
+
+`uzcv_vulkan_test` dynamically loads `vulkan-1.dll` at runtime and verifies H.264/HEVC NV12 GPU readback, CPU-staged fallback, and frame-safe resource retirement.
+
+</details>
+
+<details>
+<summary>macOS (.bundle) & iOS (libUnityZeroCopyVideo.a)</summary>
+
+Requires Xcode and an FFmpeg 8.1 build with VideoToolbox enabled for the target SDK and architecture.
 
 ```sh
+# macOS -> produces UnityZeroCopyVideo.bundle
 cmake -S native -B build/macos -DCMAKE_BUILD_TYPE=Release \
   -DFFMPEG_ROOT=/path/to/ffmpeg-macos
 cmake --build build/macos --config Release
 
+# iOS -> produces libUnityZeroCopyVideo.a (P/Invoke via __Internal)
 cmake -S native -B build/ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS \
   -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
   -DUZCV_IOS_STATIC_LIBRARY=ON -DFFMPEG_ROOT=/path/to/ffmpeg-ios
 cmake --build build/ios --config Release
 ```
 
-The macOS build produces `UnityZeroCopyVideo.bundle`. The iOS build produces `libUnityZeroCopyVideo.a` and Unity resolves its P/Invokes via `__Internal`. See the [Apple build and Unity integration instructions](docs/ARCHITECTURE.md#apple-build) for native dependencies and iOS rendering plugin registration.
+See the [Apple build and Unity integration instructions](docs/ARCHITECTURE.md#apple-build) for native framework dependencies and iOS rendering plugin registration (`UnityRegisterRenderingPluginV5`).
+
+</details>
 
 ---
 
-## Project Structure
+## Roadmap
+
+- [x] Core C++ extraction from `Insta360StreamPlugin` & UPM package skeleton
+- [x] **M1**: Dynamic multi-stream C ABI (`uzcv_api.h`), Windows D3D12VA & CUDA–D3D12 zero-copy, fence-driven slot retirement, and CTest suite
+- [x] **M2**: `libavformat` onboarding adapter (`uzcv_open_url`), Unity 6 C# UPM runtime, `CustomSdkAdapter` sample, `UnitySample/` 4-stream scene, and `uzcv_benchmark`
+- [x] **M3**: Metal zero-copy backend (`VideoToolbox` + `CVMetalTextureCache`) and CPU-staged NV12/RGBA uploads *(Windows x64 regression passed; macOS/iOS build & GPU runtime unverified on Apple hardware)*
+- **M4 — Vulkan Backend**
+  - [x] Stage 1 — CPU-staged multi-stream NV12/RGBA uploads via `vkCmdCopyBufferToImage` (verified on Windows + RTX 3080)
+  - [x] Stage 2 — CUDA external-memory NV12 zero-copy on Windows x64 (CTest-verified on RTX 3080)
+  - [ ] Unity Vulkan Player end-to-end verification with `VK_KHR_external_memory_win32` enabled on Unity's Vulkan device
+  - [ ] Extend the external-slot interface to Linux (`VK_KHR_external_memory_fd` / `DMA-BUF`) and Android (`VK_ANDROID_external_memory_android_hardware_buffer` / `AHardwareBuffer`)
+
+---
+
+## Repository Layout
 
 ```text
 UnityZeroCopyVideo/
 ├── docs/
-│   └── ARCHITECTURE.md
+│   └── ARCHITECTURE.md                 # Full architecture, slot retirement & build reference
 ├── native/
-│   ├── include/uzcv_api.h              # Versioned generic C ABI (UZCV_ABI_VERSION 1)
+│   ├── include/uzcv_api.h              # Versioned public C ABI (UZCV_ABI_VERSION 1)
 │   ├── src/                            # StreamManager, StreamDecoder, UrlInputWorker, FrameQueue, RenderAPI
 │   └── tests/                          # C11 ABI, D3D12 smoke, Vulkan GPU test, uzcv_benchmark
 ├── packages/
@@ -192,24 +260,12 @@ UnityZeroCopyVideo/
     └── Assets/Scenes/MultiStreamSample.unity
 ```
 
----
-
-## Roadmap
-
-- [x] Core C++ extraction from `Insta360StreamPlugin` & UPM skeleton
-- [x] **M1**: Dynamic multi-stream C API (`uzcv_api.h`), Windows D3D12VA & CUDA–D3D12 zero-copy, fence-driven slot retirement, and CTest suite
-- [x] **M2**: `libavformat` onboarding adapter (`uzcv_open_url`), Unity 6 C# UPM runtime, `CustomSdkAdapter` sample, `UnitySample/` 4-stream scene, and `uzcv_benchmark`
-- [x] **M3**: Metal zero-copy backend (`VideoToolbox` + `CVMetalTextureCache`) and CPU-staged NV12/RGBA uploads. Windows x64 regression tests passed. macOS/iOS compilation and GPU runtime remain unverified on Apple hardware.
-- **M4 — Vulkan backend**
-  - [x] Stage 1 — CPU-staged multi-stream NV12/RGBA uploads via `vkCmdCopyBufferToImage`, verified on Windows with an NVIDIA GeForce RTX 3080.
-  - [x] Stage 2 — CUDA external-memory NV12 zero-copy on Windows x64, verified by CTest on an NVIDIA GeForce RTX 3080.
-  - [ ] Unity Vulkan Player end-to-end verification with `VK_KHR_external_memory_win32` enabled on Unity's Vulkan device.
-  - [ ] Extend the same external-slot interface to Linux (`VK_KHR_external_memory_fd` / DMA-BUF) and Android (`VK_ANDROID_external_memory_android_hardware_buffer` / AHardwareBuffer).
+Quick links: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`packages/com.paiams.zerocopy-video/`](packages/com.paiams.zerocopy-video/) · [`UnitySample/`](UnitySample/) · [`native/`](native/)
 
 ---
 
 ## License
 
-- Project source code: [MIT License](LICENSE)
-- Unity PluginAPI headers (`native/src/Unity/`): Unity Companion License
-- FFmpeg shared libraries: LGPL
+- **Project source code**: [MIT License](LICENSE)
+- **Unity PluginAPI headers** (`native/src/Unity/`): Unity Companion License
+- **FFmpeg shared libraries**: LGPL (FFmpeg 8.1)
