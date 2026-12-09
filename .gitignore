@@ -4,8 +4,11 @@ out/
 bin/
 obj/
 *.dll
+*.dll.meta
 *.so
+*.so.meta
 *.dylib
+*.dylib.meta
 *.lib
 *.pdb
 *.ilk

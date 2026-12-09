@@ -1,6 +1,6 @@
 #pragma once
 
-#include "RenderingPluginInterface.h"
+#include "UzcvInternal.h"
 
-void SetPluginLogCallback(Insta360LogCallback callback);
-void LogMessage(Insta360LogLevel level, const char* fmt, ...);
+void SetPluginLogCallback(uzcv_log_callback_t callback);
+void LogMessage(uzcv_log_level_t level, const char* fmt, ...);

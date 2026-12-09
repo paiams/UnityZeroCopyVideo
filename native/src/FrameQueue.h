@@ -1,7 +1,8 @@
 #pragma once
 
-#include "RenderingPluginInterface.h"
+#include "UzcvInternal.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <deque>
@@ -12,19 +13,39 @@
 class BoundedFrameQueue
 {
 public:
-    explicit BoundedFrameQueue(size_t maxQueued = 2, size_t maxPoolSize = 4)
-        : maxQueued_(maxQueued), maxPoolSize_(maxPoolSize)
+    explicit BoundedFrameQueue(size_t maxQueued = 3, size_t maxPoolSize = 5)
+        : maxQueued_((std::max)(size_t{1}, maxQueued)),
+          maxPoolSize_((std::max)(maxPoolSize, maxQueued_ + 2))
     {
         pool_.reserve(maxPoolSize_);
     }
 
-    std::shared_ptr<DecodedFrameBuffer> AcquireWriteBuffer(int width, int height,
-        Insta360PixelFormat format = INSTA360_FMT_RGBA)
+    void SetCapacity(size_t maxQueued)
     {
-        if (width <= 0 || height <= 0 || (format != INSTA360_FMT_RGBA && format != INSTA360_FMT_NV12))
+        std::lock_guard<std::mutex> lock(mutex_);
+        maxQueued = (std::max)(size_t{1}, maxQueued);
+        pool_.reserve(maxQueued + 2);
+        maxQueued_ = maxQueued;
+        maxPoolSize_ = maxQueued_ + 2;
+        while (ready_.size() > maxQueued_)
+            DropOldest();
+        if (pool_.size() > maxPoolSize_)
+            pool_.resize(maxPoolSize_);
+    }
+
+    size_t GetCapacity() const
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return maxQueued_;
+    }
+
+    std::shared_ptr<DecodedFrameBuffer> AcquireWriteBuffer(int width, int height,
+        uzcv_output_format_t format = UZCV_FORMAT_RGBA)
+    {
+        if (width <= 0 || height <= 0 || (format != UZCV_FORMAT_RGBA && format != UZCV_FORMAT_NV12))
             return nullptr;
 
-        const bool nv12 = format == INSTA360_FMT_NV12;
+        const bool nv12 = format == UZCV_FORMAT_NV12;
         const int uvWidth = nv12 ? width / 2 + width % 2 : 0;
         const int uvHeight = nv12 ? height / 2 + height % 2 : 0;
         const int maxStride = (std::numeric_limits<int>::max)();
@@ -58,9 +79,9 @@ public:
         frame->uvWidth = uvWidth;
         frame->uvHeight = uvHeight;
         frame->format = format;
-        frame->colorSpace = INSTA360_CS_BT709;
+        frame->colorSpace = UZCV_CS_BT709;
         frame->fullRange = 0;
-        frame->timestampMs = 0;
+        frame->ptsUs = UZCV_PTS_UNKNOWN;
         frame->frameIndex = 0;
         return frame;
     }
@@ -77,11 +98,11 @@ public:
         frame->uvWidth = width / 2 + width % 2;
         frame->uvHeight = height / 2 + height % 2;
         frame->stride = frame->yStride = frame->uvStride = 0;
-        frame->format = INSTA360_FMT_NV12;
+        frame->format = UZCV_FORMAT_NV12;
         frame->isGpuFrame = true;
-        frame->colorSpace = INSTA360_CS_BT709;
+        frame->colorSpace = UZCV_CS_BT709;
         frame->fullRange = 0;
-        frame->timestampMs = 0;
+        frame->ptsUs = UZCV_PTS_UNKNOWN;
         frame->frameIndex = 0;
         return frame;
     }
@@ -139,7 +160,8 @@ public:
 
     void Drop(std::shared_ptr<DecodedFrameBuffer> frame)
     {
-        Recycle(std::move(frame));
+        if (frame)
+            Recycle(std::move(frame));
         ++framesDropped_;
     }
 
@@ -231,8 +253,8 @@ private:
         ++framesDropped_;
     }
 
-    const size_t maxQueued_;
-    const size_t maxPoolSize_;
+    size_t maxQueued_;
+    size_t maxPoolSize_;
     mutable std::mutex mutex_;
     std::deque<std::shared_ptr<DecodedFrameBuffer>> ready_;
     uint64_t generation_ = 0;

@@ -14,13 +14,13 @@ namespace
 {
 std::mutex logMutex;
 std::condition_variable logCallbackDoneCv;
-Insta360LogCallback logCallback = nullptr;
+uzcv_log_callback_t logCallback = nullptr;
 int activeCallbacks = 0;
 int waitingReentrantSetters = 0;
 thread_local int callbackDepth = 0;
 }
 
-void SetPluginLogCallback(Insta360LogCallback callback)
+void SetPluginLogCallback(uzcv_log_callback_t callback)
 {
     std::unique_lock<std::mutex> lock(logMutex);
     logCallback = callback;
@@ -41,7 +41,7 @@ void SetPluginLogCallback(Insta360LogCallback callback)
     }
 }
 
-void LogMessage(Insta360LogLevel level, const char* fmt, ...)
+void LogMessage(uzcv_log_level_t level, const char* fmt, ...)
 {
     char message[1024];
     va_list args;
@@ -49,7 +49,7 @@ void LogMessage(Insta360LogLevel level, const char* fmt, ...)
     std::vsnprintf(message, sizeof(message), fmt, args);
     va_end(args);
 
-    Insta360LogCallback callback = nullptr;
+    uzcv_log_callback_t callback = nullptr;
     {
         std::lock_guard<std::mutex> lock(logMutex);
         callback = logCallback;
@@ -80,11 +80,6 @@ void LogMessage(Insta360LogLevel level, const char* fmt, ...)
     OutputDebugStringA(message);
     OutputDebugStringA("\n");
 #endif
-    if (level >= INSTA360_LOG_WARNING)
+    if (level >= UZCV_LOG_WARNING)
         std::cerr << message << '\n';
-}
-
-extern "C" void UNITY_INTERFACE_EXPORT UNITY_INTERFACE_API SetLogCallback(Insta360LogCallback callback)
-{
-    SetPluginLogCallback(callback);
 }

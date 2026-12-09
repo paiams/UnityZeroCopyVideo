@@ -16,20 +16,19 @@ class CudaD3D12Transfer;
 class StreamDecoder
 {
 public:
+    explicit StreamDecoder(size_t maxQueuedFrames = 3);
     ~StreamDecoder();
 
-    bool Start(int streamIndex, Insta360CodecType codec, Insta360HwBackend preferredBackend,
-        bool allowFallback = true, Insta360PixelFormat outputFormat = INSTA360_FMT_RGBA,
-        void* sharedD3D12Device = nullptr);
-    bool EnqueuePacket(const uint8_t* data, size_t size, int64_t timestampMs);
+    bool Start(const uzcv_stream_config_t& config, void* sharedD3D12Device = nullptr);
+    bool EnqueuePacket(const uint8_t* data, size_t size, int64_t ptsUs);
     bool Flush(int timeoutMs = 2000);
     void Stop();
 
-    Insta360HwBackend GetActiveBackend() const { return activeBackend_; }
+    uzcv_backend_t GetActiveBackend() const { return activeBackend_; }
     bool IsZeroCopyActive() const { return !renderCopyFailed_.load() && zeroCopyActive_.load(); }
     BoundedFrameQueue& GetFrameQueue() { return frames_; }
-    void GetStats(Insta360StreamStats& stats) const;
-    Insta360StreamStats GetStats() const;
+    void GetStats(uzcv_stream_stats_t& stats) const;
+    uzcv_stream_stats_t GetStats() const;
     void NotifyFrameRendered(bool gpu = false) { ++framesRendered_; zeroCopyActive_ = gpu; }
     bool IsRenderCopyDisabled() const { return renderCopyFailed_.load(); }
     void DisableRenderCopy() { renderCopyFailed_ = true; zeroCopyActive_ = false; }
@@ -50,7 +49,7 @@ private:
 
     static AVPixelFormat SelectFormat(AVCodecContext* context, const AVPixelFormat* formats);
     bool OpenNextBackend();
-    bool OpenBackend(Insta360HwBackend backend);
+    bool OpenBackend(uzcv_backend_t backend);
     void FreeResources();
     void StopLocked();
     void Run();
@@ -82,23 +81,25 @@ private:
     AVFrame* frame_ = nullptr;
     AVFrame* swFrame_ = nullptr;
     SwsContext* sws_ = nullptr;
-    Insta360PixelFormat outputFormat_ = INSTA360_FMT_RGBA;
+    uzcv_output_format_t outputFormat_ = UZCV_FORMAT_RGBA;
     void* sharedD3D12Device_ = nullptr;
     bool usingSharedD3D12Device_ = false;
     std::shared_ptr<CudaD3D12Transfer> cudaTransfer_;
     std::atomic<bool> renderCopyFailed_{false};
     std::atomic<bool> zeroCopyActive_{false};
-    Insta360HwBackend backendOrder_[4]{};
+    uzcv_backend_t backendOrder_[4]{};
     size_t backendCount_ = 0;
     size_t backendCursor_ = 0;
-    Insta360HwBackend openedBackend_ = INSTA360_HW_SOFTWARE;
-    std::atomic<Insta360HwBackend> activeBackend_{INSTA360_HW_AUTO};
+    uzcv_backend_t openedBackend_ = UZCV_BACKEND_SOFTWARE;
+    std::atomic<uzcv_backend_t> activeBackend_{UZCV_BACKEND_AUTO};
     std::vector<std::shared_ptr<AVPacket>> replay_;
 
+    const size_t defaultMaxQueuedFrames_;
     BoundedFrameQueue frames_;
     std::atomic<uint64_t> producedAtStart_{0};
     std::atomic<uint64_t> droppedAtStart_{0};
     std::atomic<uint64_t> packetsReceived_{0};
     std::atomic<uint64_t> packetsDropped_{0};
+    std::atomic<uint64_t> framesDecoded_{0};
     std::atomic<uint64_t> framesRendered_{0};
 };

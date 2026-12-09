@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Unity/IUnityGraphics.h"
+#include "uzcv_api.h"
 
 #include <memory>
 #include <stddef.h>
@@ -19,10 +20,10 @@ public:
 	virtual void ProcessDeviceEvent(UnityGfxDeviceEventType type, IUnityInterfaces* interfaces) = 0;
 
 	// Is the API using "reversed" (1.0 at near plane, 0.0 at far plane) depth buffer?
-	virtual bool GetUsesReverseZ() = 0;
+	virtual bool GetUsesReverseZ() { return false; }
 
 	// Sample geometry draw (kept for compatibility with sample backends)
-	virtual void DrawSimpleTriangles(const float worldMatrix[16], int triangleCount, const void* verticesFloat3Byte4) = 0;
+	virtual void DrawSimpleTriangles(const float[16], int, const void*) {}
 
 	// Single-stream RGBA texture modification interface (implemented by all backends)
 	virtual void* BeginModifyTexture(void* textureHandle, int textureWidth, int textureHeight, int* outRowPitch) = 0;
@@ -75,12 +76,14 @@ public:
 		return CopyResult::Failed;
 	}
 
+	virtual void* GetSharedD3D12Device() { return nullptr; }
+	virtual void RetireStreamUpload(int /*streamIndex*/) {}
 	virtual bool IsStreamUploadPending(int /*streamIndex*/) { return false; }
 	virtual void ReleaseCompletedUploads(bool /*retirePending*/) {}
 
 	// Vertex buffer modification (sample compatibility)
-	virtual void* BeginModifyVertexBuffer(void* bufferHandle, size_t* outBufferSize) = 0;
-	virtual void EndModifyVertexBuffer(void* bufferHandle) = 0;
+	virtual void* BeginModifyVertexBuffer(void*, size_t*) { return nullptr; }
+	virtual void EndModifyVertexBuffer(void*) {}
 
 	// --------------------------------------------------------------------------
 	// DX12 plugin specific functions

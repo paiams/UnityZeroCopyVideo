@@ -21,6 +21,17 @@ extern "C" {
 
 // ABI version for runtime compatibility checks between C# and native plugin.
 #define UZCV_ABI_VERSION 1
+#define UZCV_PTS_UNKNOWN ((int64_t)INT64_MIN)
+#define UZCV_RENDER_EVENT_UPDATE 1
+
+// Status-returning functions return 0 on success and a negative code on error.
+typedef enum uzcv_result_t {
+    UZCV_OK = 0,
+    UZCV_E_INVALID_ARGUMENT = -1,
+    UZCV_E_INVALID_STREAM = -2,
+    UZCV_E_UNSUPPORTED = -3,
+    UZCV_E_FAILED = -4,
+} uzcv_result_t;
 
 typedef int32_t uzcv_stream_t;
 #define UZCV_INVALID_STREAM ((uzcv_stream_t)-1)
@@ -83,12 +94,16 @@ typedef void (UZCV_CALL *uzcv_log_callback_t)(int32_t level, const char* message
 UZCV_API uint32_t UZCV_CALL uzcv_get_abi_version(void);
 UZCV_API void     UZCV_CALL uzcv_set_log_callback(uzcv_log_callback_t callback);
 
-// Stream lifecycle (dynamic multi-stream handles)
+// Returns a monotonically increasing positive handle, or UZCV_INVALID_STREAM on failure.
+// UZCV_CODEC_AUTO defers decoder startup until uzcv_open_url probes H.264 or HEVC.
 UZCV_API uzcv_stream_t UZCV_CALL uzcv_create_stream(const uzcv_stream_config_t* config);
+// Destroy is idempotent.
 UZCV_API void          UZCV_CALL uzcv_destroy_stream(uzcv_stream_t stream);
 
 // Input sources
-// 1) Push raw Annex-B H.264 / HEVC packet (for custom SDKs, Insta360, WebSocket, WebRTC, etc.)
+// Push raw Annex-B H.264 or HEVC. Returns UZCV_E_UNSUPPORTED for UZCV_CODEC_AUTO
+// streams or while a URL session is active.
+// pts_us is in signed microseconds or UZCV_PTS_UNKNOWN. flags is reserved and must be 0.
 UZCV_API int32_t UZCV_CALL uzcv_push_packet(
     uzcv_stream_t  stream,
     const uint8_t* data,
@@ -96,8 +111,11 @@ UZCV_API int32_t UZCV_CALL uzcv_push_packet(
     int64_t        pts_us,
     uint32_t       flags);
 
-// 2) Open a URL / file via FFmpeg libavformat (RTSP, SRT, UDP, RTMP, MP4, etc.)
+// Validates the stream and non-empty UTF-8 URL or path, replaces the current URL session,
+// and returns UZCV_OK once the asynchronous open is accepted. Probe failures are logged.
+// The source stays selected until closed or replaced, including after EOF.
 UZCV_API int32_t UZCV_CALL uzcv_open_url(uzcv_stream_t stream, const char* url);
+// Stops the current URL session. Safe to call repeatedly or with an invalid handle.
 UZCV_API void    UZCV_CALL uzcv_close_url(uzcv_stream_t stream);
 
 // Unity texture binding

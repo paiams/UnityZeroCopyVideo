@@ -16,7 +16,7 @@
 #include <d3d12video.h>
 #endif
 
-#ifdef INSTA360_CUDA_D3D12
+#ifdef UZCV_CUDA_D3D12
 #include <cuda.h>
 #include <wrl/client.h>
 #endif
@@ -28,7 +28,7 @@ extern "C"
 #ifdef _WIN32
 #include <libavutil/hwcontext_d3d12va.h>
 #endif
-#ifdef INSTA360_CUDA_D3D12
+#ifdef UZCV_CUDA_D3D12
 #include <libavutil/hwcontext_cuda.h>
 #endif
 }
@@ -43,7 +43,7 @@ bool ConfigureSeparateD3D12Output(AVCodecContext* context)
     {
         static std::atomic<bool> logged{false};
         if (!logged.exchange(true))
-            LogMessage(INSTA360_LOG_INFO, "D3D12VA zero-copy disabled: FFmpeg avcodec version mismatch (expected 62.28.x).");
+            LogMessage(UZCV_LOG_INFO, "D3D12VA zero-copy disabled: FFmpeg avcodec version mismatch (expected 62.28.x).");
         return false;
     }
 
@@ -94,15 +94,15 @@ int SwsColorspace(AVColorSpace colorspace)
     }
 }
 
-Insta360ColorSpace StreamColorspace(int swsColorspace)
+uzcv_color_space_t StreamColorspace(int swsColorspace)
 {
     switch (swsColorspace)
     {
         case SWS_CS_FCC:
         case SWS_CS_ITU601:
-        case SWS_CS_SMPTE240M: return INSTA360_CS_BT601;
-        case SWS_CS_BT2020: return INSTA360_CS_BT2020;
-        default: return INSTA360_CS_BT709;
+        case SWS_CS_SMPTE240M: return UZCV_CS_BT601;
+        case SWS_CS_BT2020: return UZCV_CS_BT2020;
+        default: return UZCV_CS_BT709;
     }
 }
 
@@ -193,7 +193,7 @@ bool ContainsParameterSetNal(const uint8_t* data, size_t size, bool isHevc)
 }
 }
 
-#ifdef INSTA360_CUDA_D3D12
+#ifdef UZCV_CUDA_D3D12
 namespace
 {
 using Microsoft::WRL::ComPtr;
@@ -388,6 +388,11 @@ struct CudaSurface
 class CudaD3D12Transfer
 {
 public:
+    explicit CudaD3D12Transfer(size_t maxQueuedFrames)
+        : slots_((std::max)(size_t{4}, maxQueuedFrames + 2))
+    {
+    }
+
     bool Initialize(ID3D12Device* device, AVBufferRef* deviceRef)
     {
         if (!cuda_.Load(deviceRef)) return false;
@@ -437,61 +442,67 @@ public:
 
 private:
     CudaDevice cuda_;
-    std::unique_ptr<CudaSurface> slots_[4]; // Two queued, one submitted or rendering, and one producer.
+    std::vector<std::unique_ptr<CudaSurface>> slots_;
 };
 #endif
+
+StreamDecoder::StreamDecoder(size_t maxQueuedFrames)
+    : defaultMaxQueuedFrames_(maxQueuedFrames == 0 ? 3 : maxQueuedFrames),
+      frames_(defaultMaxQueuedFrames_, defaultMaxQueuedFrames_ + 2)
+{
+}
 
 StreamDecoder::~StreamDecoder()
 {
     Stop();
 }
 
-bool StreamDecoder::Start(int streamIndex, Insta360CodecType codec, Insta360HwBackend preferredBackend,
-    bool allowFallback, Insta360PixelFormat outputFormat, void* sharedD3D12Device)
+bool StreamDecoder::Start(const uzcv_stream_config_t& config, void* sharedD3D12Device)
 {
     std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
-    if (worker_.joinable() || streamIndex < 0 || streamIndex >= INSTA360_STREAM_COUNT ||
-        (codec != INSTA360_CODEC_H264 && codec != INSTA360_CODEC_H265) ||
-        preferredBackend < INSTA360_HW_AUTO || preferredBackend > INSTA360_HW_SOFTWARE ||
-        (outputFormat != INSTA360_FMT_RGBA && outputFormat != INSTA360_FMT_NV12))
+    if (worker_.joinable() ||
+        (config.codec != UZCV_CODEC_H264 && config.codec != UZCV_CODEC_HEVC) ||
+        config.preferred_backend < UZCV_BACKEND_AUTO || config.preferred_backend > UZCV_BACKEND_SOFTWARE ||
+        (config.output_format != UZCV_FORMAT_RGBA && config.output_format != UZCV_FORMAT_NV12) ||
+        config.max_queued_frames < 0)
         return false;
 
-    outputFormat_ = outputFormat;
+    outputFormat_ = static_cast<uzcv_output_format_t>(config.output_format);
     renderCopyFailed_ = false;
-    codec_ = avcodec_find_decoder(codec == INSTA360_CODEC_H265 ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
+    codec_ = avcodec_find_decoder(config.codec == UZCV_CODEC_HEVC ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
     backendCount_ = backendCursor_ = 0;
-    const bool automatic = preferredBackend == INSTA360_HW_AUTO;
-    Insta360HwBackend priority[] = {
-        INSTA360_HW_CUDA, INSTA360_HW_D3D12VA, INSTA360_HW_D3D11VA, INSTA360_HW_SOFTWARE
+    const auto preferredBackend = static_cast<uzcv_backend_t>(config.preferred_backend);
+    uzcv_backend_t priority[] = {
+        UZCV_BACKEND_CUDA, UZCV_BACKEND_D3D12VA, UZCV_BACKEND_D3D11VA, UZCV_BACKEND_SOFTWARE
     };
 #ifdef _WIN32
-    sharedD3D12Device_ = sharedD3D12Device;
+    sharedD3D12Device_ = config.enable_zero_copy != 0 && outputFormat_ == UZCV_FORMAT_NV12
+        ? sharedD3D12Device : nullptr;
     if (sharedD3D12Device_)
     {
         static_cast<ID3D12Device*>(sharedD3D12Device_)->AddRef();
-        if (automatic && outputFormat_ == INSTA360_FMT_NV12)
-            std::swap(priority[0], priority[1]);
+        std::swap(priority[0], priority[1]);
     }
 #else
     (void)sharedD3D12Device;
 #endif
-    if (!automatic)
-        backendOrder_[backendCount_++] = preferredBackend;
-    if (automatic || allowFallback)
+    if (preferredBackend == UZCV_BACKEND_AUTO)
     {
         for (const auto backend : priority)
-        {
-            if (backend != preferredBackend)
-                backendOrder_[backendCount_++] = backend;
-        }
+            backendOrder_[backendCount_++] = backend;
     }
-
-    producedAtStart_ = frames_.GetProducedCount();
-    droppedAtStart_ = frames_.GetDroppedCount();
-    packetsReceived_ = packetsDropped_ = framesRendered_ = 0;
+    else
+    {
+        backendOrder_[backendCount_++] = preferredBackend;
+    }
 
     try
     {
+        frames_.SetCapacity(config.max_queued_frames == 0
+            ? defaultMaxQueuedFrames_ : static_cast<size_t>(config.max_queued_frames));
+        producedAtStart_ = frames_.GetProducedCount();
+        droppedAtStart_ = frames_.GetDroppedCount();
+        packetsReceived_ = packetsDropped_ = framesDecoded_ = framesRendered_ = 0;
         replay_.reserve(maxReplayPackets);
         if (!codec_ || !OpenNextBackend())
         {
@@ -526,23 +537,26 @@ bool StreamDecoder::OpenNextBackend()
     return false;
 }
 
-bool StreamDecoder::OpenBackend(Insta360HwBackend backend)
+bool StreamDecoder::OpenBackend(uzcv_backend_t backend)
 {
+    if (backend == UZCV_BACKEND_VULKAN || backend == UZCV_BACKEND_METAL)
+        return false;
+
     codecCtx_ = avcodec_alloc_context3(codec_);
     frame_ = av_frame_alloc();
     swFrame_ = av_frame_alloc();
     if (!codecCtx_ || !frame_ || !swFrame_)
         return false;
 
-    codecCtx_->pkt_timebase = AVRational{1, 1000};
-    // Limit per-stream CPU threads for two simultaneous decoders.
-    codecCtx_->thread_count = backend == INSTA360_HW_SOFTWARE ? 2 : 1;
-    if (backend != INSTA360_HW_SOFTWARE)
+    codecCtx_->pkt_timebase = AVRational{1, 1000000};
+    // Limit CPU contention across streams.
+    codecCtx_->thread_count = backend == UZCV_BACKEND_SOFTWARE ? 2 : 1;
+    if (backend != UZCV_BACKEND_SOFTWARE)
     {
         constexpr AVHWDeviceType deviceTypes[] = {
             AV_HWDEVICE_TYPE_CUDA, AV_HWDEVICE_TYPE_D3D12VA, AV_HWDEVICE_TYPE_D3D11VA
         };
-        const auto device = deviceTypes[backend - INSTA360_HW_CUDA];
+        const auto device = deviceTypes[backend - UZCV_BACKEND_CUDA];
         for (int i = 0; const auto* config = avcodec_get_hw_config(codec_, i); ++i)
         {
             if (config->device_type == device && (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
@@ -554,7 +568,7 @@ bool StreamDecoder::OpenBackend(Insta360HwBackend backend)
         if (hwPixFmt_ == AV_PIX_FMT_NONE)
             return false;
 #ifdef _WIN32
-        if (backend == INSTA360_HW_D3D12VA && sharedD3D12Device_ && outputFormat_ == INSTA360_FMT_NV12)
+        if (backend == UZCV_BACKEND_D3D12VA && sharedD3D12Device_ && outputFormat_ == UZCV_FORMAT_NV12)
         {
             hwDeviceCtx_ = av_hwdevice_ctx_alloc(device);
             if (hwDeviceCtx_)
@@ -618,19 +632,19 @@ AVPixelFormat StreamDecoder::SelectFormat(AVCodecContext* context, const AVPixel
             if (*format != context->sw_pix_fmt) continue;
             // Preserve the bitstream state across a midstream format change.
             decoder.DisableRenderCopy();
-            decoder.activeBackend_ = INSTA360_HW_SOFTWARE;
+            decoder.activeBackend_ = UZCV_BACKEND_SOFTWARE;
             return *format;
         }
     }
 #endif
     // Requested HW pixel format was not offered (or rejected during renegotiation).
     // Return AV_PIX_FMT_NONE so Process() falls back cleanly through the backend chain
-    // (or fails cleanly when allowFallback == false) rather than trapping in 1-thread SW mode.
+    // or fails cleanly if a specific backend was requested.
     decoder.hwFormatRejected_ = true;
     return AV_PIX_FMT_NONE;
 }
 
-bool StreamDecoder::EnqueuePacket(const uint8_t* data, size_t size, int64_t timestampMs)
+bool StreamDecoder::EnqueuePacket(const uint8_t* data, size_t size, int64_t ptsUs)
 {
     if (!data || size == 0 || size > (std::numeric_limits<int>::max)() - AV_INPUT_BUFFER_PADDING_SIZE)
         return false;
@@ -648,7 +662,7 @@ bool StreamDecoder::EnqueuePacket(const uint8_t* data, size_t size, int64_t time
             return false;
         }
         std::memcpy(packet->data, data, size);
-        packet->pts = timestampMs;
+        packet->pts = (ptsUs == UZCV_PTS_UNKNOWN) ? AV_NOPTS_VALUE : ptsUs;
         work_.push_back({std::move(packet), 0});
         const bool flushQueued = flushCompleted_ != flushRequested_ &&
             std::any_of(work_.begin(), work_.end(), [](const Work& item) { return item.flushId != 0; });
@@ -769,7 +783,7 @@ StreamDecoder::DecodeOutcome StreamDecoder::Decode(const AVPacket* packet)
             return DecodeOutcome::HardwareFailure;
         if (drainResult != AVERROR(EAGAIN))
             return drainResult == AVERROR_INVALIDDATA ? DecodeOutcome::BitstreamError
-                                                      : (openedBackend_ != INSTA360_HW_SOFTWARE && hwFormatSelected_
+                                                      : (openedBackend_ != UZCV_BACKEND_SOFTWARE && hwFormatSelected_
                                                              ? DecodeOutcome::HardwareFailure
                                                              : DecodeOutcome::BitstreamError);
         result = avcodec_send_packet(codecCtx_, packet);
@@ -782,7 +796,7 @@ StreamDecoder::DecodeOutcome StreamDecoder::Decode(const AVPacket* packet)
         // do NOT treat them as hardware backend failures unless SelectFormat rejected HW.
         if (result == AVERROR_INVALIDDATA)
             return DecodeOutcome::BitstreamError;
-        if (openedBackend_ != INSTA360_HW_SOFTWARE && hwFormatSelected_)
+        if (openedBackend_ != UZCV_BACKEND_SOFTWARE && hwFormatSelected_)
         {
             hwRuntimeFailed_ = true;
             return DecodeOutcome::HardwareFailure;
@@ -797,7 +811,7 @@ StreamDecoder::DecodeOutcome StreamDecoder::Decode(const AVPacket* packet)
         return DecodeOutcome::Ok;
     if (result == AVERROR_INVALIDDATA)
         return DecodeOutcome::BitstreamError;
-    if (openedBackend_ != INSTA360_HW_SOFTWARE && hwFormatSelected_)
+    if (openedBackend_ != UZCV_BACKEND_SOFTWARE && hwFormatSelected_)
     {
         hwRuntimeFailed_ = true;
         return DecodeOutcome::HardwareFailure;
@@ -812,6 +826,7 @@ int StreamDecoder::ReceiveFrames()
         const int result = avcodec_receive_frame(codecCtx_, frame_);
         if (result < 0)
             return result;
+        ++framesDecoded_;
         bool published = false;
         try
         {
@@ -823,7 +838,10 @@ int StreamDecoder::ReceiveFrames()
         av_frame_unref(frame_);
         av_frame_unref(swFrame_);
         if (!published)
+        {
+            frames_.Drop(nullptr);
             return AVERROR_EXTERNAL;
+        }
     }
 }
 
@@ -840,22 +858,22 @@ bool StreamDecoder::PublishFrame()
         return false;
 
     const auto timestamp = frame_->best_effort_timestamp;
-    const auto timestampMs = timestamp == AV_NOPTS_VALUE ? 0 : timestamp;
+    const auto ptsUs = timestamp == AV_NOPTS_VALUE ? UZCV_PTS_UNKNOWN : timestamp;
     const auto frameIndex = frames_.GetProducedCount() - producedAtStart_ + 1;
 #ifdef _WIN32
     auto publishGpuFrame = [&](std::shared_ptr<DecodedFrameBuffer> output) {
         output->colorSpace = StreamColorspace(SwsColorspace(frame_->colorspace));
         output->fullRange = frame_->color_range == AVCOL_RANGE_JPEG;
-        output->timestampMs = timestampMs;
+        output->ptsUs = ptsUs;
         output->frameIndex = frameIndex;
         frames_.PushReady(std::move(output));
         return true;
     };
-#ifdef INSTA360_CUDA_D3D12
+#ifdef UZCV_CUDA_D3D12
     if (renderCopyFailed_.load())
         cudaTransfer_.reset();
 
-    if (sharedD3D12Device_ && !renderCopyFailed_.load() && outputFormat_ == INSTA360_FMT_NV12 &&
+    if (sharedD3D12Device_ && !renderCopyFailed_.load() && outputFormat_ == UZCV_FORMAT_NV12 &&
         frame_->format == AV_PIX_FMT_CUDA && frame_->hw_frames_ctx)
     {
         const auto* hwFrames = reinterpret_cast<const AVHWFramesContext*>(frame_->hw_frames_ctx->data);
@@ -870,7 +888,7 @@ bool StreamDecoder::PublishFrame()
             auto* device = static_cast<ID3D12Device*>(sharedD3D12Device_);
             if (!cudaTransfer_)
             {
-                auto transfer = std::make_shared<CudaD3D12Transfer>();
+                auto transfer = std::make_shared<CudaD3D12Transfer>(frames_.GetCapacity());
                 if (transfer->Initialize(device, hwDeviceCtx_))
                     cudaTransfer_ = std::move(transfer);
             }
@@ -892,7 +910,7 @@ bool StreamDecoder::PublishFrame()
         }
     }
 #endif
-    if (usingSharedD3D12Device_ && !renderCopyFailed_.load() && outputFormat_ == INSTA360_FMT_NV12 &&
+    if (usingSharedD3D12Device_ && !renderCopyFailed_.load() && outputFormat_ == UZCV_FORMAT_NV12 &&
         hwPixFmt_ == AV_PIX_FMT_D3D12 && frame_->format == AV_PIX_FMT_D3D12)
     {
         const auto* d3dFrame = reinterpret_cast<const AVD3D12VAFrame*>(frame_->data[0]);
@@ -945,7 +963,7 @@ bool StreamDecoder::PublishFrame()
     const int height = source->height;
     const auto colorspace = source->colorspace != AVCOL_SPC_UNSPECIFIED ? source->colorspace : frame_->colorspace;
     const int swsColorspace = SwsColorspace(colorspace);
-    const bool nv12 = outputFormat_ == INSTA360_FMT_NV12;
+    const bool nv12 = outputFormat_ == UZCV_FORMAT_NV12;
     auto output = frames_.AcquireWriteBuffer(width, height, outputFormat_);
     if (!output)
         return false;
@@ -988,7 +1006,7 @@ bool StreamDecoder::PublishFrame()
 
     output->colorSpace = StreamColorspace(swsColorspace);
     output->fullRange = fullRange;
-    output->timestampMs = timestampMs;
+    output->ptsUs = ptsUs;
     output->frameIndex = frameIndex;
     frames_.PushReady(std::move(output));
     return true;
@@ -1007,7 +1025,7 @@ void StreamDecoder::FreeResources()
     sws_ = nullptr;
     hwPixFmt_ = AV_PIX_FMT_NONE;
     hwFormatSelected_ = hwFormatRejected_ = hwRuntimeFailed_ = false;
-    activeBackend_ = INSTA360_HW_AUTO;
+    activeBackend_ = UZCV_BACKEND_AUTO;
 }
 
 void StreamDecoder::Stop()
@@ -1041,22 +1059,26 @@ void StreamDecoder::StopLocked()
     replay_.clear();
 }
 
-void StreamDecoder::GetStats(Insta360StreamStats& stats) const
+void StreamDecoder::GetStats(uzcv_stream_stats_t& stats) const
 {
     std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
-    stats.packetsReceived = packetsReceived_;
-    stats.packetsDropped = packetsDropped_;
-    stats.framesDecoded = frames_.GetProducedCount() - producedAtStart_;
-    stats.framesRendered = framesRendered_;
-    stats.framesDropped = frames_.GetDroppedCount() - droppedAtStart_;
+    stats.packets_received = packetsReceived_;
+    stats.packets_dropped = packetsDropped_;
+    stats.frames_decoded = framesDecoded_;
+    stats.frames_rendered = framesRendered_;
+    stats.frames_dropped = frames_.GetDroppedCount() - droppedAtStart_;
     frames_.GetLatestResolution(stats.width, stats.height);
-    stats.activeBackend = GetActiveBackend();
-    stats.queuedFrames = static_cast<int32_t>(frames_.GetQueuedCount());
+    stats.active_backend = GetActiveBackend();
+    stats.zero_copy_active = IsZeroCopyActive();
+    stats.color_space = UZCV_CS_BT709;
+    stats.full_range = 0;
+    frames_.GetLatestColorInfo(stats.color_space, stats.full_range);
+    stats.queued_frames = static_cast<int32_t>(frames_.GetQueuedCount());
 }
 
-Insta360StreamStats StreamDecoder::GetStats() const
+uzcv_stream_stats_t StreamDecoder::GetStats() const
 {
-    Insta360StreamStats stats{};
+    uzcv_stream_stats_t stats{};
     GetStats(stats);
     return stats;
 }
