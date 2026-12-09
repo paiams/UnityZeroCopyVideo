@@ -1,0 +1,26 @@
+{
+  "name": "com.paiams.zerocopy-video",
+  "version": "0.1.0-exp.1",
+  "displayName": "Unity Zero-Copy Video",
+  "description": "Low-latency hardware-accelerated H.264/H.265 video decoding with D3D12/CUDA/Metal/Vulkan zero-copy NV12 texture uploads for Unity.",
+  "unity": "6000.0",
+  "keywords": [
+    "video",
+    "streaming",
+    "ffmpeg",
+    "d3d12",
+    "cuda",
+    "metal",
+    "vulkan",
+    "nv12",
+    "zero-copy",
+    "rtsp"
+  ],
+  "samples": [
+    {
+      "displayName": "Dual-Fisheye Skybox",
+      "description": "Dual-stream 360 fisheye skybox shader using NV12Decode.hlsl.",
+      "path": "Samples~/DualFisheyeSkybox"
+    }
+  ]
+}
