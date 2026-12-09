@@ -8,6 +8,7 @@
 #include <stdint.h>
 
 struct IUnityInterfaces;
+struct VulkanExternalMemorySlot;
 
 // Graphics abstraction layer for the Unity native rendering plugin.
 // Implementations live in RenderAPI_D3D12.cpp, RenderAPI_D3D11.cpp, etc.
@@ -60,6 +61,12 @@ public:
 
 	// Copy GPU-resident NV12 from a planar texture or two separate plane textures into Unity textures.
 	enum class CopyResult { Submitted, Pending, Failed };
+	virtual CopyResult CopyVulkanNV12TextureForStream(const std::shared_ptr<VulkanExternalMemorySlot>&,
+		void*, void*, int, int)
+	{
+		return CopyResult::Failed;
+	}
+
 	virtual CopyResult CopyD3D12NV12TextureForStream(
 		int /*streamIndex*/,
 		void* /*srcTexture*/,

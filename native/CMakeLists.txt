@@ -8,6 +8,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(UZCV_ENABLE_CUDA_D3D12 "Enable CUDA-D3D12 interop" OFF)
 option(UZCV_ENABLE_VULKAN "Enable Vulkan rendering backend (headers only, dynamic loader)" ON)
+option(UZCV_ENABLE_CUDA_VULKAN "Enable CUDA-Vulkan interop when CUDA headers are available" ON)
 option(UZCV_BUILD_TESTS "Build native tests" ON)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -62,8 +63,12 @@ target_link_libraries(UnityZeroCopyVideo PRIVATE ${FFMPEG_LIBRARIES} d3d12 dxgi 
 set(UZCV_VULKAN_ENABLED OFF)
 set(UZCV_VULKAN_INCLUDE_DIR "")
 if(UZCV_ENABLE_VULKAN)
+    set(vulkan_sdk_include)
+    if(DEFINED ENV{VULKAN_SDK})
+        set(vulkan_sdk_include "$ENV{VULKAN_SDK}/Include")
+    endif()
     find_path(VULKAN_INCLUDE_DIR NAMES vulkan/vulkan.h
-        HINTS ENV VULKAN_INCLUDE_DIR "$ENV{VULKAN_SDK}/Include"
+        HINTS ENV VULKAN_INCLUDE_DIR ${vulkan_sdk_include}
         PATHS "C:/vcpkg/installed/x64-windows/include"
         DOC "Directory containing vulkan/vulkan.h")
     if(EXISTS "${VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
@@ -77,17 +82,23 @@ if(UZCV_ENABLE_VULKAN)
 endif()
 target_compile_definitions(UnityZeroCopyVideo PRIVATE SUPPORT_VULKAN=$<BOOL:${UZCV_VULKAN_ENABLED}>)
 
-if(UZCV_ENABLE_CUDA_D3D12)
+if(UZCV_ENABLE_CUDA_D3D12 OR (UZCV_VULKAN_ENABLED AND UZCV_ENABLE_CUDA_VULKAN))
     set(cuda_toolkit_include)
     if(DEFINED ENV{CUDA_PATH})
         set(cuda_toolkit_include "$ENV{CUDA_PATH}/include")
     endif()
     find_path(CUDA_INCLUDE_DIR NAMES cuda.h HINTS ENV CUDA_INCLUDE_DIR ${cuda_toolkit_include}
         DOC "Directory containing cuda.h")
-    if(NOT EXISTS "${CUDA_INCLUDE_DIR}/cuda.h")
+    if(EXISTS "${CUDA_INCLUDE_DIR}/cuda.h")
+        target_include_directories(UnityZeroCopyVideo PRIVATE "${CUDA_INCLUDE_DIR}")
+        if(UZCV_VULKAN_ENABLED AND UZCV_ENABLE_CUDA_VULKAN)
+            target_compile_definitions(UnityZeroCopyVideo PRIVATE UZCV_CUDA_VULKAN)
+        endif()
+    elseif(UZCV_ENABLE_CUDA_D3D12)
         message(FATAL_ERROR "Set CUDA_INCLUDE_DIR to the directory containing cuda.h.")
     endif()
-    target_include_directories(UnityZeroCopyVideo PRIVATE "${CUDA_INCLUDE_DIR}")
+endif()
+if(UZCV_ENABLE_CUDA_D3D12)
     target_compile_definitions(UnityZeroCopyVideo PRIVATE UZCV_CUDA_D3D12)
 endif()
 

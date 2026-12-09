@@ -20,7 +20,6 @@ void ShutdownRenderer()
         detached = std::move(s_CurrentAPI);
     }
 
-    SetSharedD3D12Device(nullptr);
     ResetStreams();
     if (detached)
         detached->ProcessDeviceEvent(kUnityGfxDeviceEventShutdown, s_UnityInterfaces);

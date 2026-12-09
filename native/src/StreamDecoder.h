@@ -12,6 +12,7 @@ extern "C"
 }
 
 class CudaD3D12Transfer;
+class CudaVulkanTransfer;
 
 class StreamDecoder
 {
@@ -19,7 +20,8 @@ public:
     explicit StreamDecoder(size_t maxQueuedFrames = 3);
     ~StreamDecoder();
 
-    bool Start(const uzcv_stream_config_t& config, void* sharedD3D12Device = nullptr);
+    bool Start(const uzcv_stream_config_t& config, void* sharedD3D12Device = nullptr,
+        std::shared_ptr<VulkanExternalMemoryCapability> vulkanCapability = nullptr);
     bool EnqueuePacket(const uint8_t* data, size_t size, int64_t ptsUs);
     bool Flush(int timeoutMs = 2000);
     void Stop();
@@ -32,6 +34,7 @@ public:
     void NotifyFrameRendered(bool gpu = false) { ++framesRendered_; zeroCopyActive_ = gpu; }
     bool IsRenderCopyDisabled() const { return renderCopyFailed_.load(); }
     void DisableRenderCopy() { renderCopyFailed_ = true; zeroCopyActive_ = false; }
+    void DisableVulkanCopy(const char* message);
 
 private:
     struct Work
@@ -85,6 +88,8 @@ private:
     void* sharedD3D12Device_ = nullptr;
     bool usingSharedD3D12Device_ = false;
     std::shared_ptr<CudaD3D12Transfer> cudaTransfer_;
+    std::shared_ptr<VulkanExternalMemoryCapability> vulkanCapability_;
+    std::shared_ptr<CudaVulkanTransfer> cudaVulkanTransfer_;
     std::atomic<bool> renderCopyFailed_{false};
     std::atomic<bool> zeroCopyActive_{false};
     uzcv_backend_t backendOrder_[4]{};

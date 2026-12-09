@@ -229,6 +229,7 @@ private:
     static void ResetGpuFields(DecodedFrameBuffer& frame)
     {
         frame.gpuFrameOwner.reset();
+        frame.vulkanFrameOwner.reset();
         frame.isGpuFrame = false;
         frame.gpuTexture = nullptr;
         frame.gpuUvTexture = nullptr;

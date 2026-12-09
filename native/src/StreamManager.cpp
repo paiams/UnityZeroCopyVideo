@@ -29,8 +29,9 @@ using DeviceSnapshot = void*;
 
 struct StreamEntry
 {
-    StreamEntry(const uzcv_stream_config_t& config, DeviceSnapshot device, uint64_t deviceEpoch)
-        : config(config), device(std::move(device)), deviceEpoch(deviceEpoch),
+    StreamEntry(const uzcv_stream_config_t& config, DeviceSnapshot device,
+        std::shared_ptr<VulkanExternalMemoryCapability> vulkanCapability, uint64_t deviceEpoch)
+        : config(config), device(std::move(device)), vulkanCapability(std::move(vulkanCapability)), deviceEpoch(deviceEpoch),
           decoder(config.max_queued_frames),
           format(static_cast<uzcv_output_format_t>(config.output_format)) {}
 
@@ -41,9 +42,9 @@ struct StreamEntry
         auto resolved = config;
         resolved.codec = codec;
 #ifdef _WIN32
-        return decoder.Start(resolved, device.Get());
+        return decoder.Start(resolved, device.Get(), vulkanCapability);
 #else
-        return decoder.Start(resolved, device);
+        return decoder.Start(resolved, device, vulkanCapability);
 #endif
     }
 
@@ -74,6 +75,7 @@ struct StreamEntry
 
     const uzcv_stream_config_t config;
     const DeviceSnapshot device;
+    const std::shared_ptr<VulkanExternalMemoryCapability> vulkanCapability;
     const uint64_t deviceEpoch;
     std::atomic<bool> retired{false};
     StreamDecoder decoder;
@@ -90,6 +92,7 @@ using StreamRegistry = std::unordered_map<uzcv_stream_t, std::shared_ptr<StreamE
 // One lock makes device changes and stream publication atomic with respect to reset.
 std::mutex registryMutex;
 DeviceSnapshot sharedDevice{};
+std::shared_ptr<VulkanExternalMemoryCapability> sharedVulkanCapability;
 uint64_t deviceEpoch = 0;
 int64_t nextStream = 1;
 StreamRegistry streams;
@@ -187,10 +190,13 @@ void RenderStream(RenderAPI& api, uzcv_stream_t handle, StreamEntry& entry)
     {
         if (!decoder.IsRenderCopyDisabled())
         {
-            const auto result = api.CopyD3D12NV12TextureForStream(handle,
-                frame->gpuTexture, frame->gpuUvTexture, frame->gpuSubresourceIndex,
-                frame->gpuSyncFence, frame->gpuSyncFenceValue, frame->gpuFrameOwner,
-                binding.texture, binding.uvTexture, binding.width, binding.height);
+            const auto result = frame->vulkanFrameOwner
+                ? api.CopyVulkanNV12TextureForStream(frame->vulkanFrameOwner,
+                    binding.texture, binding.uvTexture, binding.width, binding.height)
+                : api.CopyD3D12NV12TextureForStream(handle,
+                    frame->gpuTexture, frame->gpuUvTexture, frame->gpuSubresourceIndex,
+                    frame->gpuSyncFence, frame->gpuSyncFenceValue, frame->gpuFrameOwner,
+                    binding.texture, binding.uvTexture, binding.width, binding.height);
             if (result == RenderAPI::CopyResult::Pending)
             {
                 queue.RetryLatest(std::move(frame), generation);
@@ -198,7 +204,12 @@ void RenderStream(RenderAPI& api, uzcv_stream_t handle, StreamEntry& entry)
             }
             submitted = result == RenderAPI::CopyResult::Submitted;
             if (!submitted)
-                decoder.DisableRenderCopy();
+            {
+                if (frame->vulkanFrameOwner)
+                    decoder.DisableVulkanCopy("UnityZeroCopyVideo: Vulkan external NV12 recording failed. Using staged uploads.\n");
+                else
+                    decoder.DisableRenderCopy();
+            }
         }
     }
     else if (entry.format == UZCV_FORMAT_NV12)
@@ -244,13 +255,15 @@ uzcv_stream_t UZCV_CALL uzcv_create_stream(const uzcv_stream_config_t* config)
     try
     {
         DeviceSnapshot device;
+        std::shared_ptr<VulkanExternalMemoryCapability> vulkanCapability;
         uint64_t epoch;
         {
             std::lock_guard<std::mutex> lock(registryMutex);
             device = sharedDevice;
+            vulkanCapability = sharedVulkanCapability;
             epoch = deviceEpoch;
         }
-        auto entry = std::make_shared<StreamEntry>(*config, std::move(device), epoch);
+        auto entry = std::make_shared<StreamEntry>(*config, std::move(device), std::move(vulkanCapability), epoch);
         if (config->codec != UZCV_CODEC_AUTO && !entry->StartDecoder(static_cast<uzcv_codec_t>(config->codec)))
             return UZCV_INVALID_STREAM;
 
@@ -296,8 +309,8 @@ void UZCV_CALL uzcv_destroy_stream(uzcv_stream_t stream)
         entry.JoinUrl();
     }
     ClearStreamBinding(entry);
-    RetireStreamUpload(stream);
     entry.decoder.Stop();
+    RetireStreamUpload(stream);
 }
 
 int32_t UZCV_CALL uzcv_push_packet(uzcv_stream_t stream, const uint8_t* data, size_t size,
@@ -434,12 +447,20 @@ void* GetSharedD3D12Device()
 #endif
 }
 
+void SetVulkanExternalMemoryCapability(std::shared_ptr<VulkanExternalMemoryCapability> capability)
+{
+    std::lock_guard<std::mutex> lock(registryMutex);
+    sharedVulkanCapability = std::move(capability);
+    ++deviceEpoch;
+}
+
 void ResetStreams()
 {
     StreamRegistry detached;
     {
         std::lock_guard<std::mutex> lock(registryMutex);
         sharedDevice = nullptr;
+        sharedVulkanCapability.reset();
         ++deviceEpoch;
         detached.swap(streams);
         for (const auto& [handle, entry] : detached)

@@ -4,8 +4,8 @@
 
 **외부 카메라·드론·로봇·커스텀 네트워크 SDK를 위한 MIT 오픈소스 Unity 6 제로카피 멀티 스트림 디코더 백엔드**
 
-[![Status](https://img.shields.io/badge/status-M4%20Stage%201%20complete-brightgreen?style=flat-square)](#로드맵)
-[![Graphics](https://img.shields.io/badge/Graphics-D3D12%20(Verified)%20%7C%20Vulkan%20(Stage%201%20Verified)%20%7C%20Metal-5C2D91?style=flat-square)](#로드맵)
+[![Status](https://img.shields.io/badge/status-M4%20Stage%202%20CTest--verified-brightgreen?style=flat-square)](#로드맵)
+[![Graphics](https://img.shields.io/badge/Graphics-D3D12%20(Verified)%20%7C%20Vulkan%20(CTest--verified)%20%7C%20Metal-5C2D91?style=flat-square)](#로드맵)
 [![FFmpeg](https://img.shields.io/badge/FFmpeg-8.1%20LGPL-007808?style=flat-square)](#아키텍처)
 [![Unity](https://img.shields.io/badge/Unity-6000.0%2B-000000?style=flat-square)](#빠른-시작)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](#라이선스)
@@ -140,7 +140,13 @@ int32_t on_sdk_packet(uzcv_stream_t stream, const uint8_t* data, size_t size, in
 
 전체 아키텍처, D3D12 펜스 기반 슬롯 회수 수명주기, CMake 빌드 및 테스트 명령은 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)를 참고하세요.
 
-Windows에서 Vulkan 백엔드를 빌드하려면 `-DUZCV_ENABLE_VULKAN=ON`을 지정하세요. CMake가 헤더를 찾지 못하면 `VULKAN_INCLUDE_DIR`에 `vulkan/vulkan.h`가 들어 있는 디렉터리를 지정하세요. 네이티브 테스트를 활성화하면 CTest에 `uzcv_vulkan_test`가 등록됩니다. 이 테스트는 실행 시 `vulkan-1.dll`을 불러와 GPU 텍스처의 픽셀 값과 펜스 완료 후 스테이징 리소스 회수를 검증합니다.
+| 그래픽 백엔드 | 제로카피 경로 | 검증 현황 |
+| :--- | :--- | :--- |
+| Direct3D 12 (Windows x64) | D3D12VA, CUDA–D3D12 | Unity 6 및 네이티브 CTest |
+| Vulkan (Windows x64) | `VK_KHR_external_memory_win32`를 통한 CUDA 외부 메모리, CPU 스테이징 폴백 | RTX 3080에서 네이티브 CTest 통과. Unity Vulkan Player 검증은 Unity의 논리 디바이스에 해당 확장이 활성화되어야 진행할 수 있습니다. |
+| Metal (Apple 플랫폼) | VideoToolbox, CVMetalTextureCache | 예정 |
+
+Windows에서 Vulkan 백엔드를 빌드하려면 `-DUZCV_ENABLE_VULKAN=ON`을 지정하세요. CMake가 `vulkan/vulkan.h`를 찾지 못하면 `VULKAN_INCLUDE_DIR`에 헤더 경로를 지정하세요. CUDA–Vulkan을 빌드하려면 `UZCV_ENABLE_CUDA_VULKAN`을 켜고 `CUDA_INCLUDE_DIR`에 `cuda.h`가 들어 있는 디렉터리를 지정하세요. 네이티브 테스트 `uzcv_vulkan_test`는 실행 시 `vulkan-1.dll`을 불러와 H.264·HEVC NV12 GPU 픽셀, CPU 스테이징 폴백, 프레임 완료 후 리소스 회수를 검증합니다.
 
 - **공용 C ABI**: [`native/include/uzcv_api.h`](native/include/uzcv_api.h)
 - **UPM C# 런타임**: [`ZeroCopyVideoStream.cs`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoStream.cs), [`ZeroCopyVideoPlayer.cs`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoPlayer.cs), [`UzcvNative.cs`](packages/com.paiams.zerocopy-video/Runtime/UzcvNative.cs)
@@ -179,7 +185,9 @@ UnityZeroCopyVideo/
 - [ ] **M3**: Metal 제로카피 백엔드 (`VideoToolbox` + `CVMetalTextureCache`)
 - **M4 — Vulkan 백엔드**
   - [x] 1단계 — CPU 스테이징을 거친 멀티 스트림 NV12/RGBA 업로드를 `vkCmdCopyBufferToImage`로 구현하고 Windows의 NVIDIA GeForce RTX 3080에서 검증했습니다.
-  - [ ] 2단계 — `Vulkan Video` / `DMA-BUF` / `AHardwareBuffer` 제로카피.
+  - [x] 2단계 — Windows x64에서 CUDA 외부 메모리를 이용한 NV12 제로카피를 구현하고 NVIDIA GeForce RTX 3080에서 CTest로 검증했습니다.
+  - [ ] Unity Vulkan 디바이스에 `VK_KHR_external_memory_win32`를 활성화한 환경에서 Player 종단 간 검증.
+  - [ ] 동일한 외부 슬롯 인터페이스를 Linux(`VK_KHR_external_memory_fd` / DMA-BUF)와 Android(`VK_ANDROID_external_memory_android_hardware_buffer` / AHardwareBuffer)로 확장.
 
 ---
 

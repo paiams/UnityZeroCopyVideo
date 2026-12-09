@@ -4,8 +4,8 @@
 
 **MIT open-source Unity 6 Zero-Copy Multi-Stream Decoder Backend for external camera, drone, robot, and custom network SDKs**
 
-[![Status](https://img.shields.io/badge/status-M4%20Stage%201%20complete-brightgreen?style=flat-square)](#roadmap)
-[![Graphics](https://img.shields.io/badge/Graphics-D3D12%20(Verified)%20%7C%20Vulkan%20(Stage%201%20Verified)%20%7C%20Metal-5C2D91?style=flat-square)](#roadmap)
+[![Status](https://img.shields.io/badge/status-M4%20Stage%202%20CTest--verified-brightgreen?style=flat-square)](#roadmap)
+[![Graphics](https://img.shields.io/badge/Graphics-D3D12%20(Verified)%20%7C%20Vulkan%20(CTest--verified)%20%7C%20Metal-5C2D91?style=flat-square)](#roadmap)
 [![FFmpeg](https://img.shields.io/badge/FFmpeg-8.1%20LGPL-007808?style=flat-square)](#architecture)
 [![Unity](https://img.shields.io/badge/Unity-6000.0%2B-000000?style=flat-square)](#quickstart)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](#license)
@@ -140,7 +140,13 @@ int32_t on_sdk_packet(uzcv_stream_t stream, const uint8_t* data, size_t size, in
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, D3D12 slot retirement lifecycle, and CMake build/test instructions.
 
-On Windows, configure with `-DUZCV_ENABLE_VULKAN=ON` and point `VULKAN_INCLUDE_DIR` to the directory containing `vulkan/vulkan.h` if CMake needs help finding it. With native tests enabled, CTest registers `uzcv_vulkan_test` to verify GPU pixel readback and fence-driven staging retirement. The test loads `vulkan-1.dll` at runtime.
+| Graphics backend | Zero-copy path | Verification |
+| :--- | :--- | :--- |
+| Direct3D 12 (Windows x64) | D3D12VA and CUDA–D3D12 | Unity 6 and native CTest |
+| Vulkan (Windows x64) | CUDA external memory via `VK_KHR_external_memory_win32`, with CPU-staged fallback | Native CTest on RTX 3080. Unity Vulkan Player verification is pending and requires the extension on Unity's logical device. |
+| Metal (Apple platforms) | VideoToolbox and CVMetalTextureCache | Planned |
+
+On Windows, configure with `-DUZCV_ENABLE_VULKAN=ON` and provide `VULKAN_INCLUDE_DIR` if CMake cannot find `vulkan/vulkan.h`. To build CUDA–Vulkan interop, enable `UZCV_ENABLE_CUDA_VULKAN` and point `CUDA_INCLUDE_DIR` to the directory containing `cuda.h`. The native `uzcv_vulkan_test` loads `vulkan-1.dll` at runtime and checks H.264 and HEVC NV12 GPU readback, CPU-staged fallback, and frame-safe resource retirement.
 
 - **Public C ABI**: [`native/include/uzcv_api.h`](native/include/uzcv_api.h)
 - **UPM C# Runtime**: [`ZeroCopyVideoStream.cs`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoStream.cs), [`ZeroCopyVideoPlayer.cs`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoPlayer.cs), [`UzcvNative.cs`](packages/com.paiams.zerocopy-video/Runtime/UzcvNative.cs)
@@ -179,7 +185,9 @@ UnityZeroCopyVideo/
 - [ ] **M3**: Metal zero-copy backend (`VideoToolbox` + `CVMetalTextureCache`)
 - **M4 — Vulkan backend**
   - [x] Stage 1 — CPU-staged multi-stream NV12/RGBA uploads via `vkCmdCopyBufferToImage`, verified on Windows with an NVIDIA GeForce RTX 3080.
-  - [ ] Stage 2 — `Vulkan Video` / `DMA-BUF` / `AHardwareBuffer` zero-copy.
+  - [x] Stage 2 — CUDA external-memory NV12 zero-copy on Windows x64, verified by CTest on an NVIDIA GeForce RTX 3080.
+  - [ ] Unity Vulkan Player end-to-end verification with `VK_KHR_external_memory_win32` enabled on Unity's Vulkan device.
+  - [ ] Extend the same external-slot interface to Linux (`VK_KHR_external_memory_fd` / DMA-BUF) and Android (`VK_ANDROID_external_memory_android_hardware_buffer` / AHardwareBuffer).
 
 ---
 

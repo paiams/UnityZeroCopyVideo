@@ -4,8 +4,14 @@
 #if SUPPORT_VULKAN
 
 #define VK_NO_PROTOTYPES
+#ifdef UZCV_CUDA_VULKAN
+#define VK_USE_PLATFORM_WIN32_KHR
+#endif
 #include "Unity/IUnityGraphicsVulkan.h"
 
+#include "UzcvInternal.h"
+
+#include <cassert>
 #include <cstring>
 #include <limits>
 #include <list>
@@ -28,6 +34,195 @@ struct VulkanFunctions
     PFN_vkCmdCopyBufferToImage vkCmdCopyBufferToImage = nullptr;
     PFN_vkDeviceWaitIdle vkDeviceWaitIdle = nullptr;
 };
+
+#ifdef UZCV_CUDA_VULKAN
+constexpr auto externalHandleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32_BIT;
+constexpr size_t externalSlotLimit = 3;
+
+struct VulkanExternalSlot final : VulkanExternalMemorySlot
+{
+    const VulkanExternalMemoryCapability* owner = nullptr;
+    std::weak_ptr<void> stream;
+    int width = 0;
+    int height = 0;
+    bool retired = false;
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+};
+
+class VulkanExternalMemoryPool final : public VulkanExternalMemoryCapability
+{
+public:
+    VulkanExternalMemoryPool(VkDevice device, VulkanFunctions vk, VkPhysicalDeviceMemoryProperties properties,
+        PFN_vkGetMemoryWin32HandleKHR exportMemory)
+        : device_(device), vk_(vk), properties_(properties), exportMemory_(exportMemory) {}
+
+    AcquireResult Acquire(const std::shared_ptr<void>& stream, int width, int height,
+        std::shared_ptr<VulkanExternalMemorySlot>& slot) override;
+    void Collect();
+    void Shutdown();
+
+private:
+    bool Allocate(VulkanExternalSlot& slot);
+    void Destroy(VulkanExternalSlot& slot);
+    void CollectLocked();
+
+    VkDevice device_;
+    const VulkanFunctions vk_;
+    const VkPhysicalDeviceMemoryProperties properties_;
+    const PFN_vkGetMemoryWin32HandleKHR exportMemory_;
+    std::mutex mutex_;
+    std::list<std::shared_ptr<VulkanExternalSlot>> slots_;
+};
+
+VulkanExternalMemoryCapability::AcquireResult VulkanExternalMemoryPool::Acquire(
+    const std::shared_ptr<void>& stream, int width, int height, std::shared_ptr<VulkanExternalMemorySlot>& slot)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (device_ == VK_NULL_HANDLE)
+        return AcquireResult::Failed;
+
+    size_t count = 0;
+    for (auto& candidate : slots_)
+    {
+        if (candidate->retired || candidate->stream.owner_before(stream) || stream.owner_before(candidate->stream))
+            continue;
+        if (candidate->width != width || candidate->height != height)
+        {
+            candidate->retired = true;
+            continue;
+        }
+        ++count;
+        if (!slot && candidate.use_count() == 1)
+            slot = candidate;
+    }
+    CollectLocked();
+    assert(count <= externalSlotLimit);
+    if (slot)
+        return AcquireResult::Acquired;
+    if (count >= externalSlotLimit)
+        return AcquireResult::Busy;
+
+    // Keep the allocation in the pool before creating any Vulkan handles.
+    auto candidate = std::make_shared<VulkanExternalSlot>();
+    candidate->owner = this;
+    candidate->stream = stream;
+    candidate->width = width;
+    candidate->height = height;
+    slots_.push_back(candidate);
+    if (!Allocate(*candidate))
+    {
+        Destroy(*candidate);
+        slots_.pop_back();
+        return AcquireResult::Failed;
+    }
+    slot = std::move(candidate);
+    return AcquireResult::Acquired;
+}
+
+bool VulkanExternalMemoryPool::Allocate(VulkanExternalSlot& slot)
+{
+    slot.uvOffset = (static_cast<VkDeviceSize>(slot.width) * slot.height + 3) & ~VkDeviceSize{3};
+    const VkDeviceSize uvWidth = slot.width / 2 + slot.width % 2;
+    const VkDeviceSize uvHeight = slot.height / 2 + slot.height % 2;
+
+    VkExternalMemoryBufferCreateInfo external{};
+    external.sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO;
+    external.handleTypes = externalHandleType;
+    VkBufferCreateInfo buffer{};
+    buffer.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    buffer.pNext = &external;
+    buffer.size = slot.uvOffset + uvWidth * uvHeight * 2;
+    buffer.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    buffer.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    if (vk_.vkCreateBuffer(device_, &buffer, nullptr, &slot.buffer) != VK_SUCCESS)
+        return false;
+
+    VkMemoryRequirements requirements{};
+    vk_.vkGetBufferMemoryRequirements(device_, slot.buffer, &requirements);
+    uint32_t memoryType = 0;
+    while (memoryType < properties_.memoryTypeCount)
+    {
+        if ((requirements.memoryTypeBits & (1u << memoryType)) &&
+            (properties_.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
+            break;
+        ++memoryType;
+    }
+    if (memoryType == properties_.memoryTypeCount)
+        return false;
+
+    VkMemoryDedicatedAllocateInfo dedicated{};
+    dedicated.sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO;
+    dedicated.buffer = slot.buffer;
+    VkExportMemoryAllocateInfo exportInfo{};
+    exportInfo.sType = VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO;
+    exportInfo.pNext = &dedicated;
+    exportInfo.handleTypes = externalHandleType;
+    VkMemoryAllocateInfo memory{};
+    memory.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    memory.pNext = &exportInfo;
+    memory.allocationSize = requirements.size;
+    memory.memoryTypeIndex = memoryType;
+    if (vk_.vkAllocateMemory(device_, &memory, nullptr, &slot.memory) != VK_SUCCESS ||
+        vk_.vkBindBufferMemory(device_, slot.buffer, slot.memory, 0) != VK_SUCCESS)
+        return false;
+
+    VkMemoryGetWin32HandleInfoKHR handleInfo{};
+    handleInfo.sType = VK_STRUCTURE_TYPE_MEMORY_GET_WIN32_HANDLE_INFO_KHR;
+    handleInfo.memory = slot.memory;
+    handleInfo.handleType = externalHandleType;
+    HANDLE handle = nullptr;
+    if (exportMemory_(device_, &handleInfo, &handle) != VK_SUCCESS || !handle)
+        return false;
+    slot.exportHandle = handle;
+    slot.allocationSize = requirements.size;
+    slot.valid = true;
+    return true;
+}
+
+void VulkanExternalMemoryPool::Destroy(VulkanExternalSlot& slot)
+{
+    std::lock_guard<std::mutex> lock(slot.mutex);
+    slot.valid = false;
+    slot.cudaMapping.reset();
+    if (slot.exportHandle)
+    {
+        CloseHandle(slot.exportHandle);
+        slot.exportHandle = nullptr;
+    }
+    if (slot.buffer != VK_NULL_HANDLE)
+        vk_.vkDestroyBuffer(device_, slot.buffer, nullptr);
+    if (slot.memory != VK_NULL_HANDLE)
+        vk_.vkFreeMemory(device_, slot.memory, nullptr);
+}
+
+void VulkanExternalMemoryPool::CollectLocked()
+{
+    slots_.remove_if([this](const auto& slot)
+    {
+        if (slot.use_count() != 1 || (!slot->retired && !slot->stream.expired()))
+            return false;
+        Destroy(*slot);
+        return true;
+    });
+}
+
+void VulkanExternalMemoryPool::Collect()
+{
+    std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    if (lock.owns_lock())
+        CollectLocked();
+}
+
+void VulkanExternalMemoryPool::Shutdown()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& slot : slots_)
+        Destroy(*slot);
+    slots_.clear();
+    device_ = VK_NULL_HANDLE;
+}
+#endif
 
 struct StagingBuffer
 {
@@ -90,6 +285,16 @@ public:
     void ReleaseCompletedUploads(bool) override;
 
 private:
+#ifdef UZCV_CUDA_VULKAN
+    CopyResult CopyVulkanNV12TextureForStream(const std::shared_ptr<VulkanExternalMemorySlot>& slot,
+        void* yHandle, void* uvHandle, int width, int height) override;
+    bool InitializeExternalMemory(const UnityVulkanInstance& instance, PFN_vkGetDeviceProcAddr getDeviceProcAddr);
+
+    std::shared_ptr<VulkanExternalMemoryPool> m_externalMemory;
+    std::list<std::pair<std::shared_ptr<VulkanExternalMemorySlot>, unsigned long long>> m_recordedExternalUploads;
+    PFN_vkCmdPipelineBarrier m_pipelineBarrier = nullptr;
+    uint32_t m_queueFamily = VK_QUEUE_FAMILY_IGNORED;
+#endif
     void Shutdown();
     bool CreateStagingBuffer(VkDeviceSize size, StagingBuffer& staging);
     void DestroyStagingBuffer(StagingBuffer& staging);
@@ -159,9 +364,75 @@ void RenderAPI_Vulkan::ProcessDeviceEvent(UnityGfxDeviceEventType type, IUnityIn
         UnityVulkanPluginEventConfig config{};
         config.renderPassPrecondition = kUnityVulkanRenderPass_EnsureOutside;
         config.graphicsQueueAccess = kUnityVulkanGraphicsQueueAccess_DontCare;
+        config.flags = kUnityVulkanEventConfigFlag_EnsurePreviousFrameSubmission;
         m_unityVulkan->ConfigureEvent(UZCV_RENDER_EVENT_UPDATE, &config);
     }
+#ifdef UZCV_CUDA_VULKAN
+    if (!InitializeExternalMemory(instance, getDeviceProcAddr))
+        OutputDebugStringA("UnityZeroCopyVideo: Vulkan external memory unavailable. Using staged uploads.\n");
+#endif
 }
+
+#ifdef UZCV_CUDA_VULKAN
+bool RenderAPI_Vulkan::InitializeExternalMemory(const UnityVulkanInstance& instance,
+    PFN_vkGetDeviceProcAddr getDeviceProcAddr)
+{
+    const auto resolve = [&](const char* core, const char* extension)
+    {
+        const auto proc = instance.getInstanceProcAddr(instance.instance, core);
+        return proc ? proc : instance.getInstanceProcAddr(instance.instance, extension);
+    };
+    const auto getProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceProperties2>(
+        resolve("vkGetPhysicalDeviceProperties2", "vkGetPhysicalDeviceProperties2KHR"));
+    const auto getExternalProperties = reinterpret_cast<PFN_vkGetPhysicalDeviceExternalBufferProperties>(
+        resolve("vkGetPhysicalDeviceExternalBufferProperties", "vkGetPhysicalDeviceExternalBufferPropertiesKHR"));
+    const auto exportMemory = reinterpret_cast<PFN_vkGetMemoryWin32HandleKHR>(
+        getDeviceProcAddr(m_device, "vkGetMemoryWin32HandleKHR"));
+    m_pipelineBarrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(getDeviceProcAddr(m_device, "vkCmdPipelineBarrier"));
+    if (!exportMemory || !getProperties || !getExternalProperties || !m_pipelineBarrier ||
+        instance.queueFamilyIndex == VK_QUEUE_FAMILY_IGNORED)
+        return false;
+
+    VkPhysicalDeviceExternalBufferInfo query{};
+    query.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_BUFFER_INFO;
+    query.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    query.handleType = externalHandleType;
+    VkExternalBufferProperties external{};
+    external.sType = VK_STRUCTURE_TYPE_EXTERNAL_BUFFER_PROPERTIES;
+    getExternalProperties(instance.physicalDevice, &query, &external);
+    if (!(external.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT))
+        return false;
+
+    VkPhysicalDeviceIDProperties id{};
+    id.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
+    VkPhysicalDeviceProperties2 properties{};
+    properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    properties.pNext = &id;
+    getProperties(instance.physicalDevice, &properties);
+    // Dedicated allocations are core in 1.1. On 1.0 the device must enable the KHR entry point.
+    if (properties.properties.apiVersion < VK_API_VERSION_1_1 &&
+        !getDeviceProcAddr(m_device, "vkGetBufferMemoryRequirements2KHR"))
+        return false;
+
+    try
+    {
+        m_externalMemory = std::make_shared<VulkanExternalMemoryPool>(m_device, m_vk, m_memoryProperties, exportMemory);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return false;
+    }
+    static_assert(VK_UUID_SIZE == 16 && VK_LUID_SIZE == 8);
+    std::memcpy(m_externalMemory->uuid.data(), id.deviceUUID, VK_UUID_SIZE);
+    std::memcpy(m_externalMemory->luid.data(), id.deviceLUID, VK_LUID_SIZE);
+    m_externalMemory->nodeMask = id.deviceNodeMask;
+    m_externalMemory->luidValid = id.deviceLUIDValid && id.deviceNodeMask &&
+        (id.deviceNodeMask & (id.deviceNodeMask - 1)) == 0;
+    m_queueFamily = instance.queueFamilyIndex;
+    SetVulkanExternalMemoryCapability(m_externalMemory);
+    return true;
+}
+#endif
 
 void RenderAPI_Vulkan::Shutdown()
 {
@@ -169,8 +440,20 @@ void RenderAPI_Vulkan::Shutdown()
         DestroyStagingBuffer(entry.second.staging);
     m_pendingUploads.clear();
 
-    if (m_device != VK_NULL_HANDLE && !m_recordedUploads.empty())
+    bool hasOutstandingUploads = !m_recordedUploads.empty();
+#ifdef UZCV_CUDA_VULKAN
+    hasOutstandingUploads |= !m_recordedExternalUploads.empty();
+#endif
+    if (m_device != VK_NULL_HANDLE && hasOutstandingUploads)
         m_vk.vkDeviceWaitIdle(m_device);
+#ifdef UZCV_CUDA_VULKAN
+    if (m_externalMemory)
+    {
+        m_externalMemory->Shutdown();
+        m_recordedExternalUploads.clear();
+        m_externalMemory.reset();
+    }
+#endif
     for (auto& upload : m_recordedUploads)
         DestroyStagingBuffer(upload.staging);
     m_recordedUploads.clear();
@@ -308,6 +591,66 @@ bool RenderAPI_Vulkan::RecordCopies(StagingBuffer& staging, const UnityVulkanIma
     return true;
 }
 
+#ifdef UZCV_CUDA_VULKAN
+RenderAPI::CopyResult RenderAPI_Vulkan::CopyVulkanNV12TextureForStream(
+    const std::shared_ptr<VulkanExternalMemorySlot>& lease, void* yHandle, void* uvHandle, int width, int height)
+{
+    const auto& slot = static_cast<const VulkanExternalSlot&>(*lease);
+    if (!m_externalMemory || slot.owner != m_externalMemory.get() || !yHandle || !uvHandle ||
+        slot.width != width || slot.height != height)
+        return CopyResult::Failed;
+
+    UnityVulkanRecordingState recording{};
+    if (!m_unityVulkan->CommandRecordingState(&recording, kUnityVulkanGraphicsQueueAccess_DontCare) ||
+        recording.commandBuffer == VK_NULL_HANDLE)
+        return CopyResult::Pending;
+
+    const VkBufferImageCopy regions[] = {
+        ImageCopyRegion(width, height, 0),
+        ImageCopyRegion(width / 2 + width % 2, height / 2 + height % 2, slot.uvOffset)
+    };
+    m_unityVulkan->EnsureOutsideRenderPass();
+    UnityVulkanImage images[2]{};
+    if (!ValidateTexture(yHandle, regions[0], VK_FORMAT_R8_UNORM) ||
+        !ValidateTexture(uvHandle, regions[1], VK_FORMAT_R8G8_UNORM) ||
+        !PrepareTexture(yHandle, images[0]) || !PrepareTexture(uvHandle, images[1]))
+        return CopyResult::Failed;
+
+    if (!m_unityVulkan->CommandRecordingState(&recording, kUnityVulkanGraphicsQueueAccess_DontCare) ||
+        recording.commandBuffer == VK_NULL_HANDLE)
+        return CopyResult::Pending;
+    try
+    {
+        m_recordedExternalUploads.emplace_back(lease, recording.currentFrameNumber);
+    }
+    catch (const std::bad_alloc&)
+    {
+        return CopyResult::Failed;
+    }
+
+    // CUDA stream completion precedes publication. Unity's frame fence covers the release back to CUDA.
+    VkBufferMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+    barrier.dstQueueFamilyIndex = m_queueFamily;
+    barrier.buffer = slot.buffer;
+    barrier.size = VK_WHOLE_SIZE;
+    m_pipelineBarrier(recording.commandBuffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 0, nullptr, 1, &barrier, 0, nullptr);
+    for (uint32_t i = 0; i < 2; ++i)
+        m_vk.vkCmdCopyBufferToImage(recording.commandBuffer, slot.buffer, images[i].image,
+            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &regions[i]);
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.dstAccessMask = 0;
+    barrier.srcQueueFamilyIndex = m_queueFamily;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_EXTERNAL;
+    m_pipelineBarrier(recording.commandBuffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+        0, 0, nullptr, 1, &barrier, 0, nullptr);
+    return CopyResult::Submitted;
+}
+#endif
+
 bool RenderAPI_Vulkan::UploadNV12TextureForStream(int streamIndex, void* yHandle, void* uvHandle, int width, int height,
     const uint8_t* yData, int yStride, const uint8_t* uvData, int uvStride)
 {
@@ -405,24 +748,40 @@ void RenderAPI_Vulkan::RetireStreamUpload(int streamIndex)
     auto pending = m_pendingUploads.extract(streamIndex);
     if (!pending.empty())
         DestroyStagingBuffer(pending.mapped().staging);
+#ifdef UZCV_CUDA_VULKAN
+    if (m_externalMemory)
+        m_externalMemory->Collect();
+#endif
 }
 
 void RenderAPI_Vulkan::ReleaseCompletedUploads(bool)
 {
-    if (m_recordedUploads.empty())
-        return;
-
+    bool hasOutstandingUploads = !m_recordedUploads.empty();
+#ifdef UZCV_CUDA_VULKAN
+    hasOutstandingUploads |= !m_recordedExternalUploads.empty();
+#endif
     UnityVulkanRecordingState recording{};
-    if (!m_unityVulkan->CommandRecordingState(&recording, kUnityVulkanGraphicsQueueAccess_DontCare))
-        return;
-
-    m_recordedUploads.remove_if([&](RecordedUpload& upload)
+    if (hasOutstandingUploads &&
+        m_unityVulkan->CommandRecordingState(&recording, kUnityVulkanGraphicsQueueAccess_DontCare))
     {
-        if (upload.frameNumber > recording.safeFrameNumber)
-            return false;
-        DestroyStagingBuffer(upload.staging);
-        return true;
-    });
+        m_recordedUploads.remove_if([&](RecordedUpload& upload)
+        {
+            if (upload.frameNumber > recording.safeFrameNumber)
+                return false;
+            DestroyStagingBuffer(upload.staging);
+            return true;
+        });
+#ifdef UZCV_CUDA_VULKAN
+        m_recordedExternalUploads.remove_if([&](const auto& upload)
+        {
+            return upload.second <= recording.safeFrameNumber;
+        });
+#endif
+    }
+#ifdef UZCV_CUDA_VULKAN
+    if (m_externalMemory)
+        m_externalMemory->Collect();
+#endif
 }
 }
 

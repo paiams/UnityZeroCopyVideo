@@ -6,6 +6,7 @@
 #include <chrono>
 #include <cstring>
 #include <limits>
+#include <string>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -16,8 +17,10 @@
 #include <d3d12video.h>
 #endif
 
-#ifdef UZCV_CUDA_D3D12
+#if defined(UZCV_CUDA_D3D12) || defined(UZCV_CUDA_VULKAN)
 #include <cuda.h>
+#endif
+#ifdef UZCV_CUDA_D3D12
 #include <wrl/client.h>
 #endif
 
@@ -28,7 +31,7 @@ extern "C"
 #ifdef _WIN32
 #include <libavutil/hwcontext_d3d12va.h>
 #endif
-#ifdef UZCV_CUDA_D3D12
+#if defined(UZCV_CUDA_D3D12) || defined(UZCV_CUDA_VULKAN)
 #include <libavutil/hwcontext_cuda.h>
 #endif
 }
@@ -193,26 +196,37 @@ bool ContainsParameterSetNal(const uint8_t* data, size_t size, bool isHevc)
 }
 }
 
-#ifdef UZCV_CUDA_D3D12
+#if defined(UZCV_CUDA_D3D12) || defined(UZCV_CUDA_VULKAN)
 namespace
 {
-using Microsoft::WRL::ComPtr;
-
 #define CUDA_INTEROP_FUNCTIONS(X) \
     X(cuCtxPushCurrent, "cuCtxPushCurrent_v2") \
     X(cuCtxPopCurrent, "cuCtxPopCurrent_v2") \
     X(cuCtxGetDevice, "cuCtxGetDevice") \
     X(cuDeviceGetLuid, "cuDeviceGetLuid") \
     X(cuImportExternalMemory, "cuImportExternalMemory") \
+    X(cuDestroyExternalMemory, "cuDestroyExternalMemory") \
+    X(cuMemcpy2DAsync, "cuMemcpy2DAsync_v2") \
+    X(cuStreamSynchronize, "cuStreamSynchronize")
+
+#ifdef UZCV_CUDA_D3D12
+#define CUDA_D3D12_FUNCTIONS(X) \
     X(cuExternalMemoryGetMappedMipmappedArray, "cuExternalMemoryGetMappedMipmappedArray") \
     X(cuMipmappedArrayGetLevel, "cuMipmappedArrayGetLevel") \
     X(cuMipmappedArrayDestroy, "cuMipmappedArrayDestroy") \
-    X(cuDestroyExternalMemory, "cuDestroyExternalMemory") \
     X(cuImportExternalSemaphore, "cuImportExternalSemaphore") \
     X(cuSignalExternalSemaphoresAsync, "cuSignalExternalSemaphoresAsync") \
-    X(cuDestroyExternalSemaphore, "cuDestroyExternalSemaphore") \
-    X(cuMemcpy2DAsync, "cuMemcpy2DAsync_v2") \
-    X(cuStreamSynchronize, "cuStreamSynchronize")
+    X(cuDestroyExternalSemaphore, "cuDestroyExternalSemaphore")
+#endif
+#ifdef UZCV_CUDA_VULKAN
+#define CUDA_VULKAN_FUNCTIONS(X) \
+    X(cuInit, "cuInit") \
+    X(cuDeviceGetCount, "cuDeviceGetCount") \
+    X(cuDeviceGet, "cuDeviceGet") \
+    X(cuExternalMemoryGetMappedBuffer, "cuExternalMemoryGetMappedBuffer") \
+    X(cuMemFree, "cuMemFree_v2") \
+    X(cuMemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2")
+#endif
 
 struct CudaDevice
 {
@@ -222,6 +236,13 @@ struct CudaDevice
     UINT nodeMask = 0;
 #define CUDA_DECLARE(fn, symbol) decltype(&::fn) fn = nullptr;
     CUDA_INTEROP_FUNCTIONS(CUDA_DECLARE)
+#ifdef UZCV_CUDA_D3D12
+    CUDA_D3D12_FUNCTIONS(CUDA_DECLARE)
+#endif
+#ifdef UZCV_CUDA_VULKAN
+    CUDA_VULKAN_FUNCTIONS(CUDA_DECLARE)
+    decltype(&::cuDeviceGetUuid) cuDeviceGetUuid = nullptr;
+#endif
 #undef CUDA_DECLARE
 
     ~CudaDevice()
@@ -230,7 +251,7 @@ struct CudaDevice
         if (driver) FreeLibrary(driver);
     }
 
-    bool Load(AVBufferRef* deviceRef)
+    bool LoadDriver()
     {
         driver = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!driver) return false;
@@ -239,11 +260,45 @@ struct CudaDevice
         if (!fn) return false;
         CUDA_INTEROP_FUNCTIONS(CUDA_LOAD)
 #undef CUDA_LOAD
+        return true;
+    }
+
+    bool RetainContext(AVBufferRef* deviceRef)
+    {
         device = av_buffer_ref(deviceRef);
         if (!device) return false;
         hw = static_cast<AVCUDADeviceContext*>(reinterpret_cast<AVHWDeviceContext*>(device->data)->hwctx);
         return true;
     }
+
+#ifdef UZCV_CUDA_D3D12
+    bool LoadD3D12(AVBufferRef* deviceRef)
+    {
+        if (!LoadDriver()) return false;
+#define CUDA_LOAD(fn, symbol) \
+        fn = reinterpret_cast<decltype(fn)>(GetProcAddress(driver, symbol)); \
+        if (!fn) return false;
+        CUDA_D3D12_FUNCTIONS(CUDA_LOAD)
+#undef CUDA_LOAD
+        return RetainContext(deviceRef);
+    }
+#endif
+
+#ifdef UZCV_CUDA_VULKAN
+    bool LoadVulkan()
+    {
+        if (!LoadDriver()) return false;
+#define CUDA_LOAD(fn, symbol) \
+        fn = reinterpret_cast<decltype(fn)>(GetProcAddress(driver, symbol)); \
+        if (!fn) return false;
+        CUDA_VULKAN_FUNCTIONS(CUDA_LOAD)
+#undef CUDA_LOAD
+        cuDeviceGetUuid = reinterpret_cast<decltype(cuDeviceGetUuid)>(GetProcAddress(driver, "cuDeviceGetUuid_v2"));
+        if (!cuDeviceGetUuid)
+            cuDeviceGetUuid = reinterpret_cast<decltype(cuDeviceGetUuid)>(GetProcAddress(driver, "cuDeviceGetUuid"));
+        return cuInit(0) == CUDA_SUCCESS;
+    }
+#endif
 };
 #undef CUDA_INTEROP_FUNCTIONS
 
@@ -260,7 +315,13 @@ struct ScopedCudaContext
         }
     }
 };
+}
+#endif
 
+#ifdef UZCV_CUDA_D3D12
+namespace
+{
+using Microsoft::WRL::ComPtr;
 struct CudaPlane
 {
     CUexternalMemory memory = nullptr;
@@ -395,7 +456,7 @@ public:
 
     bool Initialize(ID3D12Device* device, AVBufferRef* deviceRef)
     {
-        if (!cuda_.Load(deviceRef)) return false;
+        if (!cuda_.LoadD3D12(deviceRef)) return false;
         const ScopedCudaContext context{cuda_};
         CUdevice gpu = 0;
         LUID luid{};
@@ -446,6 +507,140 @@ private:
 };
 #endif
 
+#ifdef UZCV_CUDA_VULKAN
+namespace
+{
+struct CudaVulkanMapping
+{
+    explicit CudaVulkanMapping(std::shared_ptr<CudaDevice> device) : cuda(std::move(device)) {}
+
+    ~CudaVulkanMapping()
+    {
+        const ScopedCudaContext context{*cuda};
+        if (!context.current) return;
+        if (address) cuda->cuMemFree(address);
+        if (memory) cuda->cuDestroyExternalMemory(memory);
+    }
+
+    bool Import(VulkanExternalMemorySlot& slot)
+    {
+        CUDA_EXTERNAL_MEMORY_HANDLE_DESC external{};
+        external.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32;
+        external.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
+        external.size = slot.allocationSize;
+        external.handle.win32.handle = slot.exportHandle;
+        const auto imported = cuda->cuImportExternalMemory(&memory, &external);
+        CloseHandle(slot.exportHandle);
+        slot.exportHandle = nullptr;
+        if (imported != CUDA_SUCCESS)
+            return false;
+
+        CUDA_EXTERNAL_MEMORY_BUFFER_DESC buffer{};
+        buffer.size = slot.allocationSize;
+        return cuda->cuExternalMemoryGetMappedBuffer(&address, memory, &buffer) == CUDA_SUCCESS;
+    }
+
+    bool CopyPlane(const AVFrame& frame, int plane, CUdeviceptr dst, size_t rowBytes, int rows) const
+    {
+        CUDA_MEMCPY2D copy{};
+        copy.srcMemoryType = copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+        copy.srcDevice = reinterpret_cast<CUdeviceptr>(frame.data[plane]);
+        copy.srcPitch = frame.linesize[plane];
+        copy.dstDevice = dst;
+        copy.dstPitch = copy.WidthInBytes = rowBytes;
+        copy.Height = rows;
+        const auto stream = cuda->hw->stream;
+        const auto result = cuda->cuMemcpy2DAsync(&copy, stream);
+        if (result != CUDA_ERROR_INVALID_VALUE)
+            return result == CUDA_SUCCESS;
+
+        // CUDA can reject a packed pitch on pointers that did not come from cuMemAllocPitch.
+        for (int row = 0; row < rows; ++row)
+        {
+            if (cuda->cuMemcpyDtoDAsync(dst + row * rowBytes,
+                    copy.srcDevice + row * copy.srcPitch, rowBytes, stream) != CUDA_SUCCESS)
+                return false;
+        }
+        return true;
+    }
+
+    std::shared_ptr<CudaDevice> cuda;
+    CUexternalMemory memory = nullptr;
+    CUdeviceptr address = 0;
+};
+}
+
+class CudaVulkanTransfer
+{
+public:
+    bool Open(const VulkanExternalMemoryCapability& capability, AVBufferRef*& device)
+    {
+        if (!cuda_->LoadVulkan())
+            return false;
+        int count = 0;
+        if (cuda_->cuDeviceGetCount(&count) != CUDA_SUCCESS)
+            return false;
+
+        int matched = -1;
+        for (int ordinal = 0; ordinal < count; ++ordinal)
+        {
+            CUdevice gpu;
+            if (cuda_->cuDeviceGet(&gpu, ordinal) != CUDA_SUCCESS)
+                continue;
+            CUuuid uuid{};
+            if (cuda_->cuDeviceGetUuid && cuda_->cuDeviceGetUuid(&uuid, gpu) == CUDA_SUCCESS &&
+                std::memcmp(uuid.bytes, capability.uuid.data(), capability.uuid.size()) == 0)
+            {
+                matched = ordinal;
+                break;
+            }
+            unsigned int nodeMask = 0;
+            char luid[8]{};
+            if (capability.luidValid && cuda_->cuDeviceGetLuid(luid, &nodeMask, gpu) == CUDA_SUCCESS &&
+                nodeMask == capability.nodeMask && std::memcmp(luid, capability.luid.data(), sizeof(luid)) == 0)
+                matched = ordinal;
+        }
+        if (matched < 0)
+            return false;
+
+        const auto ordinal = std::to_string(matched);
+        if (av_hwdevice_ctx_create(&device, AV_HWDEVICE_TYPE_CUDA, ordinal.c_str(), nullptr, 0) < 0 ||
+            !cuda_->RetainContext(device))
+            return false;
+        const ScopedCudaContext context{*cuda_};
+        CUdevice expected, actual;
+        return context.current && cuda_->cuDeviceGet(&expected, matched) == CUDA_SUCCESS &&
+            cuda_->cuCtxGetDevice(&actual) == CUDA_SUCCESS && actual == expected;
+    }
+
+    bool Copy(VulkanExternalMemorySlot& slot, const AVFrame& frame, size_t uvRowBytes, int uvHeight)
+    {
+        std::lock_guard<std::mutex> lock(slot.mutex);
+        if (!slot.valid)
+            return false;
+        const ScopedCudaContext context{*cuda_};
+        if (!context.current)
+            return false;
+        if (!slot.cudaMapping)
+        {
+            auto mapping = std::make_shared<CudaVulkanMapping>(cuda_);
+            if (!mapping->Import(slot))
+                return false;
+            slot.cudaMapping = std::move(mapping);
+        }
+        const auto& mapping = *static_cast<const CudaVulkanMapping*>(slot.cudaMapping.get());
+        const bool copied = mapping.CopyPlane(frame, 0, mapping.address, frame.width, frame.height) &&
+            mapping.CopyPlane(frame, 1, mapping.address + slot.uvOffset, uvRowBytes, uvHeight);
+        // Drain even after a partial copy before FFmpeg can reuse the decode surface.
+        const auto synchronized = cuda_->cuStreamSynchronize(cuda_->hw->stream);
+        return copied && synchronized == CUDA_SUCCESS;
+    }
+
+private:
+    std::shared_ptr<CudaDevice> cuda_ = std::make_shared<CudaDevice>();
+};
+#endif
+
 StreamDecoder::StreamDecoder(size_t maxQueuedFrames)
     : defaultMaxQueuedFrames_(maxQueuedFrames == 0 ? 3 : maxQueuedFrames),
       frames_(defaultMaxQueuedFrames_, defaultMaxQueuedFrames_ + 2)
@@ -457,7 +652,8 @@ StreamDecoder::~StreamDecoder()
     Stop();
 }
 
-bool StreamDecoder::Start(const uzcv_stream_config_t& config, void* sharedD3D12Device)
+bool StreamDecoder::Start(const uzcv_stream_config_t& config, void* sharedD3D12Device,
+    std::shared_ptr<VulkanExternalMemoryCapability> vulkanCapability)
 {
     std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
     if (worker_.joinable() ||
@@ -486,6 +682,9 @@ bool StreamDecoder::Start(const uzcv_stream_config_t& config, void* sharedD3D12D
 #else
     (void)sharedD3D12Device;
 #endif
+    if (!sharedD3D12Device_ && config.enable_zero_copy != 0 && outputFormat_ == UZCV_FORMAT_NV12)
+        vulkanCapability_ = std::move(vulkanCapability);
+
     if (preferredBackend == UZCV_BACKEND_AUTO)
     {
         for (const auto backend : priority)
@@ -590,6 +789,26 @@ bool StreamDecoder::OpenBackend(uzcv_backend_t backend)
                 {
                     av_buffer_unref(&hwDeviceCtx_);
                 }
+            }
+        }
+#endif
+#ifdef UZCV_CUDA_VULKAN
+        if (backend == UZCV_BACKEND_CUDA && vulkanCapability_ && !IsRenderCopyDisabled())
+        {
+            try
+            {
+                auto transfer = std::make_shared<CudaVulkanTransfer>();
+                if (transfer->Open(*vulkanCapability_, hwDeviceCtx_))
+                    cudaVulkanTransfer_ = std::move(transfer);
+            }
+            catch (const std::bad_alloc&)
+            {
+                // The staged path can still use an ordinary FFmpeg hardware device.
+            }
+            if (!cudaVulkanTransfer_)
+            {
+                av_buffer_unref(&hwDeviceCtx_);
+                DisableVulkanCopy("UnityZeroCopyVideo: No matching CUDA context for Vulkan. Using staged uploads.\n");
             }
         }
 #endif
@@ -869,6 +1088,48 @@ bool StreamDecoder::PublishFrame()
         frames_.PushReady(std::move(output));
         return true;
     };
+#ifdef UZCV_CUDA_VULKAN
+    if (cudaVulkanTransfer_ && IsRenderCopyDisabled())
+        cudaVulkanTransfer_.reset();
+    if (cudaVulkanTransfer_ && frame_->format == AV_PIX_FMT_CUDA && frame_->hw_frames_ctx)
+    {
+        const auto* hwFrames = reinterpret_cast<const AVHWFramesContext*>(frame_->hw_frames_ctx->data);
+        const int width = frame_->width;
+        const int height = frame_->height;
+        const size_t uvRowBytes = static_cast<size_t>(width / 2 + width % 2) * 2;
+        const int uvHeight = height / 2 + height % 2;
+        if (hwFrames->sw_format == AV_PIX_FMT_NV12 && hwDeviceCtx_ &&
+            hwFrames->device_ctx == reinterpret_cast<const AVHWDeviceContext*>(hwDeviceCtx_->data) &&
+            width > 0 && height > 0 && frame_->data[0] && frame_->data[1] &&
+            frame_->linesize[0] >= width && frame_->linesize[1] >= 0 &&
+            static_cast<size_t>(frame_->linesize[1]) >= uvRowBytes)
+        {
+            try
+            {
+                std::shared_ptr<VulkanExternalMemorySlot> slot;
+                const auto result = vulkanCapability_->Acquire(cudaVulkanTransfer_, width, height, slot);
+                if (result == VulkanExternalMemoryCapability::AcquireResult::Busy)
+                {
+                    frames_.Drop(nullptr);
+                    return true;
+                }
+                if (result == VulkanExternalMemoryCapability::AcquireResult::Acquired &&
+                    cudaVulkanTransfer_->Copy(*slot, *frame_, uvRowBytes, uvHeight))
+                {
+                    auto output = frames_.AcquireGpuFrameBuffer(width, height);
+                    output->vulkanFrameOwner = std::move(slot);
+                    return publishGpuFrame(std::move(output));
+                }
+            }
+            catch (const std::bad_alloc&)
+            {
+                // Allocation failure is also eligible for the staged path.
+            }
+            cudaVulkanTransfer_.reset();
+            DisableVulkanCopy("UnityZeroCopyVideo: Vulkan external buffer transfer failed. Using staged uploads.\n");
+        }
+    }
+#endif
 #ifdef UZCV_CUDA_D3D12
     if (renderCopyFailed_.load())
         cudaTransfer_.reset();
@@ -1017,6 +1278,7 @@ void StreamDecoder::FreeResources()
     zeroCopyActive_ = false;
     usingSharedD3D12Device_ = false;
     cudaTransfer_.reset();
+    cudaVulkanTransfer_.reset();
     avcodec_free_context(&codecCtx_);
     av_frame_free(&frame_);
     av_frame_free(&swFrame_);
@@ -1049,6 +1311,7 @@ void StreamDecoder::StopLocked()
         avcodec_flush_buffers(codecCtx_);
     frames_.Clear();
     FreeResources();
+    vulkanCapability_.reset();
 #ifdef _WIN32
     if (sharedD3D12Device_)
     {
@@ -1057,6 +1320,19 @@ void StreamDecoder::StopLocked()
     }
 #endif
     replay_.clear();
+}
+
+void StreamDecoder::DisableVulkanCopy(const char* message)
+{
+    zeroCopyActive_ = false;
+#ifdef _WIN32
+    // These paths can run inside decoder or renderer locks.
+    if (!renderCopyFailed_.exchange(true))
+        OutputDebugStringA(message);
+#else
+    (void)message;
+    renderCopyFailed_ = true;
+#endif
 }
 
 void StreamDecoder::GetStats(uzcv_stream_stats_t& stats) const

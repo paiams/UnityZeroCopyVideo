@@ -1,4 +1,5 @@
 #define VK_NO_PROTOTYPES
+#define VK_USE_PLATFORM_WIN32_KHR
 #include <windows.h>
 
 #include "Unity/IUnityGraphics.h"
@@ -11,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <mutex>
 #include <thread>
 #include <unordered_map>
 #include <unordered_set>
@@ -76,28 +78,53 @@ VkPhysicalDeviceMemoryProperties memoryProperties{};
 VkCommandPool commandPool = VK_NULL_HANDLE;
 VkCommandBuffer commandBuffer = VK_NULL_HANDLE;
 VkFence frameFence = VK_NULL_HANDLE;
-constexpr VkDeviceSize readbackCapacity = 2 * (128 * 128 + 64 * 64 * 2) + 64 * 64 * 4;
+constexpr VkDeviceSize readbackCapacity = (128 * 128 + 192 * 192) * 3 / 2 + 64 * 64 * 4;
 VkBuffer readback = VK_NULL_HANDLE;
 VkDeviceMemory readbackMemory = VK_NULL_HANDLE;
 std::unordered_map<VkImage, UnityVulkanImage> textures;
 
 std::unordered_set<VkBuffer> stagingBuffers;
 std::unordered_set<VkDeviceMemory> stagingMemories;
+std::unordered_set<VkBuffer> externalBuffers;
+std::mutex resourceMutex;
 unsigned int deviceWaitIdleCalls = 0;
+uint32_t deviceApiVersion = VK_API_VERSION_1_0;
+bool selectedRtx3080 = false;
+bool externalMemoryEnabled = false;
+
+void CheckPluginResources(size_t external, size_t staged)
+{
+    std::lock_guard<std::mutex> lock(resourceMutex);
+    CHECK(externalBuffers.size() == external);
+    CHECK(stagingBuffers.size() == external + staged);
+    CHECK(stagingMemories.size() == external + staged);
+}
 
 VkResult VKAPI_CALL TrackCreateBuffer(VkDevice device, const VkBufferCreateInfo* info,
     const VkAllocationCallbacks* allocator, VkBuffer* buffer)
 {
     const auto result = vkCreateBuffer(device, info, allocator, buffer);
     if (result == VK_SUCCESS)
+    {
+        std::lock_guard<std::mutex> lock(resourceMutex);
         CHECK(stagingBuffers.insert(*buffer).second);
+        for (auto* next = static_cast<const VkBaseInStructure*>(info->pNext); next; next = next->pNext)
+        {
+            if (next->sType == VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO)
+                CHECK(externalBuffers.insert(*buffer).second);
+        }
+    }
     return result;
 }
 
 void VKAPI_CALL TrackDestroyBuffer(VkDevice device, VkBuffer buffer, const VkAllocationCallbacks* allocator)
 {
     if (buffer != VK_NULL_HANDLE)
+    {
+        std::lock_guard<std::mutex> lock(resourceMutex);
         CHECK(stagingBuffers.erase(buffer) == 1);
+        externalBuffers.erase(buffer);
+    }
     vkDestroyBuffer(device, buffer, allocator);
 }
 
@@ -106,14 +133,20 @@ VkResult VKAPI_CALL TrackAllocateMemory(VkDevice device, const VkMemoryAllocateI
 {
     const auto result = vkAllocateMemory(device, info, allocator, memory);
     if (result == VK_SUCCESS)
+    {
+        std::lock_guard<std::mutex> lock(resourceMutex);
         CHECK(stagingMemories.insert(*memory).second);
+    }
     return result;
 }
 
 void VKAPI_CALL TrackFreeMemory(VkDevice device, VkDeviceMemory memory, const VkAllocationCallbacks* allocator)
 {
     if (memory != VK_NULL_HANDLE)
+    {
+        std::lock_guard<std::mutex> lock(resourceMutex);
         CHECK(stagingMemories.erase(memory) == 1);
+    }
     vkFreeMemory(device, memory, allocator);
 }
 
@@ -184,7 +217,11 @@ bool SelectPhysicalDevice(const std::vector<VkPhysicalDevice>& devices)
         }
     }
     if (bestRank > 0)
+    {
+        deviceApiVersion = selected.apiVersion;
+        selectedRtx3080 = bestRank == 3;
         std::printf("Vulkan device: %s\n", selected.deviceName);
+    }
     return bestRank > 0;
 }
 
@@ -205,13 +242,37 @@ VkDeviceMemory Allocate(const VkMemoryRequirements& requirements, VkMemoryProper
     FailTest();
 }
 
-void InitializeVulkan()
+bool SupportsExternalMemory()
+{
+    const auto enumerateExtensions = InstanceFunction<PFN_vkEnumerateDeviceExtensionProperties>(
+        "vkEnumerateDeviceExtensionProperties");
+    uint32_t count = 0;
+    CHECK_VK(enumerateExtensions(instance.physicalDevice, nullptr, &count, nullptr));
+    std::vector<VkExtensionProperties> extensions(count);
+    CHECK_VK(enumerateExtensions(instance.physicalDevice, nullptr, &count, extensions.data()));
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        if (std::strcmp(extensions[i].extensionName, VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME) == 0)
+            return true;
+    }
+    return false;
+}
+
+void InitializeVulkan(bool requestExternalMemory)
 {
     loader = LoadLibraryA("vulkan-1.dll");
     CHECK(loader);
     getInstanceProcAddr = reinterpret_cast<PFN_vkGetInstanceProcAddr>(GetProcAddress(loader, "vkGetInstanceProcAddr"));
     CHECK(getInstanceProcAddr);
-    const VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    uint32_t loaderVersion = VK_API_VERSION_1_0;
+    const auto enumerateVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+        getInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+    if (enumerateVersion)
+        CHECK_VK(enumerateVersion(&loaderVersion));
+    VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
+    application.apiVersion = loaderVersion >= VK_API_VERSION_1_1 ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0;
+    VkInstanceCreateInfo instanceInfo{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+    instanceInfo.pApplicationInfo = &application;
     const auto createInstance = InstanceFunction<PFN_vkCreateInstance>("vkCreateInstance");
     CHECK_VK(createInstance(&instanceInfo, nullptr, &instance.instance));
     destroyInstance = InstanceFunction<PFN_vkDestroyInstance>("vkDestroyInstance");
@@ -234,11 +295,20 @@ void InitializeVulkan()
     queueInfo.queueCount = 1;
     queueInfo.pQueuePriorities = &priority;
     VkDeviceCreateInfo deviceInfo{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+    const char* extensions[] = {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME};
+    externalMemoryEnabled = requestExternalMemory && application.apiVersion >= VK_API_VERSION_1_1 &&
+        deviceApiVersion >= VK_API_VERSION_1_1 && SupportsExternalMemory();
+    if (externalMemoryEnabled)
+    {
+        deviceInfo.enabledExtensionCount = 1;
+        deviceInfo.ppEnabledExtensionNames = extensions;
+    }
     deviceInfo.queueCreateInfoCount = 1;
     deviceInfo.pQueueCreateInfos = &queueInfo;
     const auto createDevice = InstanceFunction<PFN_vkCreateDevice>("vkCreateDevice");
     CHECK_VK(createDevice(instance.physicalDevice, &deviceInfo, nullptr, &instance.device));
     getDeviceProcAddr = InstanceFunction<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
+    CHECK((getDeviceProcAddr(instance.device, "vkGetMemoryWin32HandleKHR") != nullptr) == externalMemoryEnabled);
 
 #define LOAD(name) name = reinterpret_cast<PFN_##name>(getDeviceProcAddr(instance.device, #name)); CHECK(name);
     DEVICE_FUNCTIONS(LOAD)
@@ -344,9 +414,9 @@ bool UNITY_INTERFACE_API AccessTexture(void* nativeTexture, const VkImageSubreso
     return true;
 }
 
-IUnityInterfaces Initialize()
+IUnityInterfaces Initialize(bool requestExternalMemory)
 {
-    InitializeVulkan();
+    InitializeVulkan(requestExternalMemory);
     graphics.GetRenderer = [] { return kUnityGfxRendererVulkan; };
     graphics.RegisterDeviceEventCallback = [](IUnityGraphicsDeviceEventCallback callback) { deviceEvent = callback; };
     graphics.UnregisterDeviceEventCallback = [](IUnityGraphicsDeviceEventCallback callback) {
@@ -483,6 +553,11 @@ void Shutdown()
     vkDestroyDevice(instance.device, nullptr);
     destroyInstance(instance.instance, nullptr);
     FreeLibrary(loader);
+    textures.clear();
+    instance = {};
+    recording = {};
+    configured = false;
+    deviceWaitIdleCalls = 0;
 }
 }
 
@@ -512,9 +587,10 @@ struct VideoStream
     VkImage chroma = VK_NULL_HANDLE;
 };
 
-VideoStream CreateAndPush(const AccessUnit& unit, uzcv_output_format_t format)
+VideoStream CreateStream(const AccessUnit& unit, uzcv_output_format_t format,
+    uzcv_backend_t backend, bool zeroCopy)
 {
-    const uzcv_stream_config_t config{sizeof(config), unit.codec, UZCV_BACKEND_SOFTWARE, format, 0, 0};
+    const uzcv_stream_config_t config{sizeof(config), unit.codec, backend, format, zeroCopy, 0};
     VideoStream stream{};
     stream.handle = uzcv_create_stream(&config);
     CHECK(stream.handle > 0);
@@ -531,21 +607,45 @@ VideoStream CreateAndPush(const AccessUnit& unit, uzcv_output_format_t format)
         CHECK(uzcv_set_rgba_texture(stream.handle, reinterpret_cast<void*>(stream.primary),
             unit.size, unit.size) == UZCV_OK);
     }
-    for (const auto pts : {int64_t{0}, UZCV_PTS_UNKNOWN})
-        CHECK(uzcv_push_packet(stream.handle, unit.bytes, unit.byteCount, pts, 0) == UZCV_OK);
     return stream;
+}
+
+void Push(const VideoStream& stream, const AccessUnit& unit, int64_t pts)
+{
+    CHECK(uzcv_push_packet(stream.handle, unit.bytes, unit.byteCount, pts, 0) == UZCV_OK);
+}
+
+VideoStream CreateAndPush(const AccessUnit& unit, uzcv_output_format_t format,
+    uzcv_backend_t backend = UZCV_BACKEND_SOFTWARE, bool zeroCopy = false)
+{
+    const auto stream = CreateStream(unit, format, backend, zeroCopy);
+    Push(stream, unit, 0);
+    Push(stream, unit, UZCV_PTS_UNKNOWN);
+    return stream;
+}
+
+template<typename Predicate>
+uzcv_stream_stats_t WaitForStats(uzcv_stream_t stream, Predicate ready)
+{
+    const auto deadline = Clock::now() + 10s;
+    uzcv_stream_stats_t stats{};
+    do
+    {
+        stats = Stats(stream);
+        if (ready(stats))
+            return stats;
+        std::this_thread::sleep_for(2ms);
+    } while (Clock::now() < deadline);
+    std::fprintf(stderr, "Timed out waiting for stream %d (backend=%d, decoded=%llu, rendered=%llu, dropped=%llu, queued=%d)\n",
+        stream, stats.active_backend, static_cast<unsigned long long>(stats.frames_decoded),
+        static_cast<unsigned long long>(stats.frames_rendered), static_cast<unsigned long long>(stats.frames_dropped),
+        stats.queued_frames);
+    FailTest();
 }
 
 void WaitForDecode(uzcv_stream_t stream)
 {
-    const auto deadline = Clock::now() + 10s;
-    do
-    {
-        if (Stats(stream).queued_frames > 0)
-            return;
-        std::this_thread::sleep_for(2ms);
-    } while (Clock::now() < deadline);
-    CHECK(Stats(stream).queued_frames > 0);
+    WaitForStats(stream, [](const auto& stats) { return stats.queued_frames > 0; });
 }
 
 void RenderUpdate(UnityRenderingEvent render)
@@ -626,24 +726,141 @@ uzcv_stream_t TestDeferredRetirement(UnityRenderingEvent render)
     CHECK(MockUnity::deviceWaitIdleCalls == 0);
     return replacement.handle;
 }
+
+void TestStagedNV12(UnityRenderingEvent render, bool requestZeroCopy)
+{
+    MockUnity::CheckPluginResources(0, 0);
+    const auto stream = CreateAndPush(red, UZCV_FORMAT_NV12, UZCV_BACKEND_AUTO, requestZeroCopy);
+    WaitForDecode(stream.handle);
+    MockUnity::BeginFrame();
+    RenderUpdate(render);
+    const auto stats = Stats(stream.handle);
+    CHECK(stats.frames_rendered == 1 && stats.zero_copy_active == 0);
+    MockUnity::CheckPluginResources(0, 1);
+    MockUnity::SubmitAndCheckPixels({
+        {"staged red Y", stream.primary, {81}}, {"staged red UV", stream.chroma, {90, 240}},
+    });
+    uzcv_destroy_stream(stream.handle);
+    CHECK(MockUnity::deviceWaitIdleCalls == 0);
+    MockUnity::recording.safeFrameNumber = MockUnity::recording.currentFrameNumber;
+    MockUnity::BeginFrame();
+    RenderUpdate(render);
+    MockUnity::CheckPluginResources(0, 0);
+    MockUnity::SubmitAndWait();
+    std::printf("Vulkan CPU-staged NV12 passed (external_memory_win32=%d, enable_zero_copy=%d, zero_copy_active=%d)\n",
+        MockUnity::externalMemoryEnabled, requestZeroCopy, stats.zero_copy_active);
+}
+
+#ifdef UZCV_CUDA_VULKAN
+// One 192x192 Main-profile IDR, large enough for NVDEC. FFmpeg software decode yields Y=41, U=240, V=110.
+constexpr uint8_t kHevcBlue192[] = {
+    0, 0, 0, 1, 64, 1, 12, 1, 255, 255, 1, 96, 0, 0, 3, 0, 144, 0, 0, 3, 0, 0, 3, 0, 90, 153, 192, 144,
+    0, 0, 0, 1, 66, 1, 1, 1, 96, 0, 0, 3, 0, 144, 0, 0, 3, 0, 0, 3, 0, 90, 160, 24, 32, 48, 89, 102, 116,
+    164, 33, 25, 27, 245, 12, 4, 4, 0, 0, 3, 0, 4, 0, 0, 3, 0, 5, 128, 23, 121, 68, 0, 2, 73, 240, 0, 0,
+    244, 36, 4, 0, 0, 0, 1, 68, 1, 192, 165, 124, 12, 201, 0, 0, 0, 1, 78, 1, 1, 3, 0, 0, 10, 128, 0, 0,
+    0, 1, 38, 1, 175, 6, 120, 148, 216, 186, 175, 247, 114, 255, 239, 127, 197, 253, 255, 255, 239, 86,
+    127, 47, 242, 41, 232, 227, 122, 197, 125, 201, 135, 176, 150, 57, 166, 204, 0, 0, 3, 0, 0, 3, 0, 0,
+    3, 0, 0, 3, 0, 1, 151,
+};
+const AccessUnit blue192{UZCV_CODEC_HEVC, 192, kHevcBlue192, sizeof(kHevcBlue192)};
+
+void TestCudaVulkanUploads(UnityRenderingEvent render)
+{
+    const auto h264 = CreateStream(red, UZCV_FORMAT_NV12, UZCV_BACKEND_CUDA, true);
+    const auto hevc = CreateStream(blue192, UZCV_FORMAT_NV12, UZCV_BACKEND_CUDA, true);
+    const auto streams = {h264.handle, hevc.handle};
+    const auto pushBoth = [&](int64_t pts) {
+        Push(h264, red, pts);
+        Push(hevc, blue192, pts);
+    };
+    const auto checkReadback = [&] {
+        MockUnity::SubmitAndCheckPixels({
+            {"CUDA H.264 Y", h264.primary, {81}}, {"CUDA H.264 UV", h264.chroma, {90, 240}},
+            {"CUDA HEVC Y", hevc.primary, {41}}, {"CUDA HEVC UV", hevc.chroma, {240, 110}},
+        });
+    };
+    const auto recordCopies = [&](uint64_t framesRendered) {
+        for (const auto handle : streams)
+            WaitForDecode(handle);
+        MockUnity::BeginFrame();
+        RenderUpdate(render);
+        for (const auto handle : streams)
+        {
+            const auto stats = Stats(handle);
+            CHECK(stats.frames_rendered == framesRendered);
+            CHECK(stats.active_backend == UZCV_BACKEND_CUDA && stats.zero_copy_active == 1);
+        }
+    };
+
+    // HEVC retains the first IDR until the next access unit arrives.
+    Push(hevc, blue192, 0);
+    // Keep all three leases per stream unsafe even after the test's readback fence signals.
+    const auto firstFrame = MockUnity::recording.currentFrameNumber + 1;
+    for (uint64_t frame = 1; frame <= 3; ++frame)
+    {
+        pushBoth(frame * 40000);
+        recordCopies(frame);
+        MockUnity::CheckPluginResources(frame * streams.size(), 0);
+        checkReadback();
+    }
+    CHECK(MockUnity::recording.safeFrameNumber < firstFrame);
+    pushBoth(160000);
+    for (const auto handle : streams)
+    {
+        const auto stats = WaitForStats(handle, [](const auto& stats) { return stats.frames_dropped > 0; });
+        CHECK(stats.queued_frames == 0 && stats.frames_rendered == 3);
+    }
+    MockUnity::CheckPluginResources(6, 0);
+
+    MockUnity::recording.safeFrameNumber = firstFrame;
+    MockUnity::BeginFrame();
+    RenderUpdate(render);
+    MockUnity::SubmitAndWait();
+    pushBoth(200000);
+    recordCopies(4);
+    MockUnity::CheckPluginResources(6, 0);
+
+    // Destroy before the final copy is submitted. Its external buffers must remain valid.
+    const auto destroyStart = Clock::now();
+    for (const auto handle : streams)
+        uzcv_destroy_stream(handle);
+    const auto destroyTime = Clock::now() - destroyStart;
+    CHECK(destroyTime < 500ms);
+    CHECK(MockUnity::deviceWaitIdleCalls == 0);
+    MockUnity::CheckPluginResources(6, 0);
+    checkReadback();
+    MockUnity::recording.safeFrameNumber = MockUnity::recording.currentFrameNumber;
+    MockUnity::BeginFrame();
+    RenderUpdate(render);
+    MockUnity::CheckPluginResources(0, 0);
+    MockUnity::SubmitAndWait();
+    std::printf("Vulkan H.264 + HEVC: active_backend=CUDA, zero_copy_active=1, 4 frames each, "
+        "0 vkDeviceWaitIdle calls, destroyed both streams in %.3f ms\n",
+        std::chrono::duration<double, std::milli>(destroyTime).count());
+}
+#endif
 }
 
 int main()
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
-    auto interfaces = MockUnity::Initialize();
     const auto module = GetModuleHandleW(L"UnityZeroCopyVideo.dll");
     CHECK(module);
     const auto load = reinterpret_cast<decltype(&UnityPluginLoad)>(GetProcAddress(module, "UnityPluginLoad"));
     const auto unload = reinterpret_cast<decltype(&UnityPluginUnload)>(GetProcAddress(module, "UnityPluginUnload"));
     CHECK(load && unload);
-    load(&interfaces);
-    CHECK(MockUnity::deviceEvent);
-    MockUnity::deviceEvent(kUnityGfxDeviceEventInitialize);
-    CHECK(MockUnity::configured);
+    const auto loadPlugin = [&](IUnityInterfaces& interfaces) {
+        load(&interfaces);
+        CHECK(MockUnity::deviceEvent);
+        MockUnity::deviceEvent(kUnityGfxDeviceEventInitialize);
+        CHECK(MockUnity::configured);
+    };
 
+    auto interfaces = MockUnity::Initialize(false);
+    loadPlugin(interfaces);
     const auto render = reinterpret_cast<UnityRenderingEvent>(uzcv_get_render_event_func());
     CHECK(render);
+    TestStagedNV12(render, true);
     TestMultiStreamUploads(render);
     const auto replacement = TestDeferredRetirement(render);
     unload();
@@ -653,5 +870,24 @@ int main()
     CHECK(uzcv_get_stats(replacement, &stale) == UZCV_E_INVALID_STREAM);
     std::puts("Vulkan replacement readback passed and plugin unload left 0 staging buffers and 0 staging memories");
     MockUnity::Shutdown();
+
+    interfaces = MockUnity::Initialize(true);
+    loadPlugin(interfaces);
+    TestStagedNV12(render, false);
+#ifdef UZCV_CUDA_VULKAN
+    if (MockUnity::externalMemoryEnabled && MockUnity::selectedRtx3080)
+        TestCudaVulkanUploads(render);
+    else
+        std::puts("CUDA-Vulkan RTX 3080 coverage skipped (RTX 3080 with VK_KHR_external_memory_win32 required)");
+#else
+    TestStagedNV12(render, true);
+    std::puts("CUDA-Vulkan build disabled; CPU-staged NV12 verified with zero-copy requested");
+#endif
+    unload();
+    CHECK(MockUnity::deviceEvent == nullptr);
+    MockUnity::CheckPluginResources(0, 0);
+    CHECK(MockUnity::deviceWaitIdleCalls == 0);
+    MockUnity::Shutdown();
+    std::puts("Vulkan plugin unload left 0 buffers and 0 device-memory allocations");
     return EXIT_SUCCESS;
 }

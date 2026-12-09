@@ -13,7 +13,7 @@
 3. **크로스 그래픽 API 제로카피**:
    - **Direct3D 12 (Windows — M1/M2 검증 완료)**: `D3D12VA` 직접 복사 및 `CUDA–D3D12 Interop`(`nvcuda.dll` 동적 로드, MIT), 하드웨어 인터롭 불가 시 CPU 스테이징 NV12 자동 폴백
    - **Metal (macOS / iOS / visionOS — M3 예정)**: `VideoToolbox` (`CVPixelBufferRef`) → `CVMetalTextureCache` → `MTLBlitCommandEncoder`
-   - **Vulkan (Windows — M4 1단계 검증 완료)**: `vkCmdCopyBufferToImage`를 사용한 CPU 스테이징 NV12/RGBA 업로드
+   - **Vulkan (Windows x64 — M4 2단계 CTest 검증 완료)** — `VK_KHR_external_memory_win32`를 통한 CUDA 외부 메모리 NV12 제로카피와 CPU 스테이징 NV12/RGBA 업로드
 4. **커스텀 셰이더 친화적 NV12 노출 및 UPM 배포**: `YTexture`(`R8`) + `UVTexture`(`RG16`) + 색 공간 메타데이터(`BT.709` / `BT.601` / `BT.2020`, `Limited` / `Full`)를 직접 노출해 [`NV12Decode.hlsl`](../packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl), `DualFisheyeSkybox`, URP/HDRP 셰이더와 매끄럽게 결합합니다.
 
 ### Non-Goals (명시적 비목표)
@@ -52,17 +52,17 @@ flowchart TB
 
 ---
 
-## 3. M1 + M2 구현 현황
+## 3. M1, M2, M4 구현 현황
 
 - **네이티브 코어 (`native/`)**:
   - [`native/include/uzcv_api.h`](../native/include/uzcv_api.h) — 버전 관리되는 공용 C ABI (`UZCV_ABI_VERSION 1`, 동적 핸들, `uzcv_push_packet`, `uzcv_open_url`, NV12/RGBA 텍스처 바인딩, 통계)
   - [`native/src/UzcvInternal.h`](../native/src/UzcvInternal.h), [`StreamManager.cpp`](../native/src/StreamManager.cpp), [`UzcvPlugin.cpp`](../native/src/UzcvPlugin.cpp) — 스트림 관리, Unity 플러그인 생명 주기 및 렌더 이벤트 연동
-  - [`native/src/StreamDecoder.h`](../native/src/StreamDecoder.h) / [`StreamDecoder.cpp`](../native/src/StreamDecoder.cpp) — FFmpeg 8.1 HW 폴백, D3D12VA 및 CUDA–D3D12 Interop
+  - [`native/src/StreamDecoder.h`](../native/src/StreamDecoder.h) / [`StreamDecoder.cpp`](../native/src/StreamDecoder.cpp) — FFmpeg 8.1 하드웨어 디코더 폴백, D3D12VA, CUDA–D3D12 및 CUDA–Vulkan 연동
   - [`native/src/UrlInputWorker.h`](../native/src/UrlInputWorker.h) / [`UrlInputWorker.cpp`](../native/src/UrlInputWorker.cpp) — `libavformat` 기반 비동기 URL/로컬 파일 디먹싱 및 Annex-B 변환 (`uzcv_open_url`)
   - [`native/src/FrameQueue.h`](../native/src/FrameQueue.h), [`PluginLog.h`](../native/src/PluginLog.h) / [`PluginLog.cpp`](../native/src/PluginLog.cpp), [`PlatformBase.h`](../native/src/PlatformBase.h)
   - [`native/src/RenderAPI.h`](../native/src/RenderAPI.h) / [`RenderAPI.cpp`](../native/src/RenderAPI.cpp), [`RenderAPI_D3D12.cpp`](../native/src/RenderAPI_D3D12.cpp), [`RenderAPI_D3D11.cpp`](../native/src/RenderAPI_D3D11.cpp), [`RenderAPI_Vulkan.cpp`](../native/src/RenderAPI_Vulkan.cpp), [`RenderAPI_Metal.mm`](../native/src/RenderAPI_Metal.mm)
   - `native/src/Unity/` — 공식 Unity PluginAPI 인터페이스 헤더
-  - [`native/CMakeLists.txt`](../native/CMakeLists.txt), [`native/tests/CMakeLists.txt`](../native/tests/CMakeLists.txt) — Windows x64 DLL 빌드, C11 ABI 테스트([`uzcv_c_abi_test.c`](../native/tests/uzcv_c_abi_test.c)), D3D12 통합 스모크 테스트([`uzcv_smoke_test.cpp`](../native/tests/uzcv_smoke_test.cpp)), 멀티 스트림 벤치마크([`uzcv_benchmark.cpp`](../native/tests/uzcv_benchmark.cpp))
+  - [`native/CMakeLists.txt`](../native/CMakeLists.txt), [`native/tests/CMakeLists.txt`](../native/tests/CMakeLists.txt) — Windows x64 DLL 빌드, C11 ABI 테스트([`uzcv_c_abi_test.c`](../native/tests/uzcv_c_abi_test.c)), D3D12 통합 스모크 테스트([`uzcv_smoke_test.cpp`](../native/tests/uzcv_smoke_test.cpp)), Vulkan GPU 읽기 테스트([`uzcv_vulkan_test.cpp`](../native/tests/uzcv_vulkan_test.cpp)), 멀티 스트림 벤치마크([`uzcv_benchmark.cpp`](../native/tests/uzcv_benchmark.cpp))
 - **Unity 6 UPM 패키지 (`packages/com.paiams.zerocopy-video/`)**:
   - [`package.json`](../packages/com.paiams.zerocopy-video/package.json) — Unity `6000.0+` UPM 매니페스트 및 샘플 정의
   - `Runtime/` — [`UzcvNative.cs`](../packages/com.paiams.zerocopy-video/Runtime/UzcvNative.cs), [`ZeroCopyVideoStream.cs`](../packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoStream.cs), [`ZeroCopyVideoPlayer.cs`](../packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoPlayer.cs)
@@ -86,9 +86,11 @@ flowchart TB
    - `RenderAPI_Metal.mm` NV12 제로카피 구현 및 macOS/iOS 빌드
 4. **M4 — Vulkan 백엔드**
    - [x] 1단계 — `vkCmdCopyBufferToImage`를 사용하는 멀티 스트림 NV12/RGBA 업로드를 Windows의 NVIDIA GeForce RTX 3080에서 검증했습니다.
-   - [ ] 2단계 — `Vulkan Video` / `DMA-BUF` / `AHardwareBuffer` 제로카피.
+   - [x] 2단계 — Windows x64용 CUDA 외부 메모리 NV12 제로카피를 구현하고 RTX 3080에서 H.264·HEVC 동시 읽기를 CTest로 검증했습니다.
+   - [ ] Unity Vulkan Player 종단 간 검증. Unity가 생성한 논리 디바이스에 `VK_KHR_external_memory_win32`가 활성화되어야 합니다.
+   - [ ] 동일한 외부 슬롯 인터페이스를 Linux(`VK_KHR_external_memory_fd` / DMA-BUF)와 Android(`VK_ANDROID_external_memory_android_hardware_buffer` / AHardwareBuffer)로 확장.
 
-Vulkan 백엔드는 Unity가 제공한 커맨드 버퍼에 텍스처 복사를 기록합니다. 스트림을 제거해도 이미 기록된 복사에 필요한 스테이징 버퍼와 메모리는 Unity의 `safeFrameNumber`가 해당 프레임 번호에 도달할 때까지 유지합니다. 다음 렌더 이벤트에서 완료된 프레임의 리소스를 회수하며, 일반 렌더링 중에는 `vkDeviceWaitIdle`을 호출하지 않습니다.
+Vulkan 백엔드는 Unity가 제공한 커맨드 버퍼에 텍스처 복사를 기록합니다. 제로카피 경로에서는 CUDA가 Vulkan에서 내보낸 버퍼에 NV12 플레인을 기록하고, Vulkan이 그 버퍼에서 Unity의 Y·UV 이미지로 복사합니다. 스트림을 제거해도 이미 기록된 복사에 필요한 외부 메모리 슬롯과 스테이징 리소스는 Unity의 `safeFrameNumber`가 해당 프레임에 도달할 때까지 유지됩니다. 다음 렌더 이벤트에서 완료된 프레임의 리소스를 회수하며, 일반 렌더링과 스트림 제거 중에는 `vkDeviceWaitIdle`을 호출하지 않습니다.
 
 ---
 
@@ -120,13 +122,13 @@ ctest --test-dir $build -C Release --output-on-failure
 
 CUDA–D3D12 구성을 검증하려면 별도 빌드 디렉터리에서 `-DUZCV_ENABLE_CUDA_D3D12=ON` 및 `-DCUDA_INCLUDE_DIR=<cuda.h가 있는 경로>`를 지정한 다음 같은 빌드와 테스트 명령을 실행합니다. 테스트 빌드는 플러그인과 FFmpeg DLL을 각 실행 파일 옆에 복사합니다.
 
-`-DUZCV_ENABLE_VULKAN=ON`으로 Vulkan 백엔드를 활성화합니다. CMake가 Vulkan 헤더를 찾지 못하면 `-DVULKAN_INCLUDE_DIR=<vulkan/vulkan.h가 있는 include 디렉터리>`를 지정합니다. 백엔드와 네이티브 테스트가 활성화된 빌드에서는 Vulkan 드라이버가 설치된 Windows에서 아래 명령으로 GPU 테스트만 실행할 수 있습니다.
+`-DUZCV_ENABLE_VULKAN=ON`으로 Vulkan 백엔드를 활성화합니다. CMake가 Vulkan 헤더를 찾지 못하면 `-DVULKAN_INCLUDE_DIR=<vulkan/vulkan.h가 있는 include 디렉터리>`를 지정합니다. CUDA–Vulkan도 빌드하려면 `-DUZCV_ENABLE_CUDA_VULKAN=ON`과 `-DCUDA_INCLUDE_DIR=<cuda.h가 있는 경로>`를 지정합니다. Vulkan 드라이버가 설치된 Windows에서 다음 명령으로 GPU 테스트를 실행할 수 있습니다.
 
 ```powershell
 ctest --test-dir $build -C Release --output-on-failure -V -R '^uzcv_vulkan_test$'
 ```
 
-`uzcv_vulkan_test`는 `vulkan-1.dll`을 실행 시 불러오고, Unity Vulkan 인터페이스를 모의 구현해 실제 GPU에 NV12 두 스트림과 RGBA 한 스트림을 업로드합니다. 픽셀 읽기, 일반 렌더링 중 디바이스 대기 호출 0회, 스트림 제거 이후 펜스 완료 시점의 스테이징 회수, 플러그인 언로드 시 남은 스테이징 리소스 정리를 확인합니다. `-DUZCV_ENABLE_VULKAN=OFF`로 구성하면 이 테스트는 빌드와 CTest 등록에서 빠집니다.
+`uzcv_vulkan_test`는 `vulkan-1.dll`을 실행 시 불러옵니다. Unity Vulkan 인터페이스를 테스트에서 구현해 실제 GPU의 CPU 스테이징 NV12/RGBA 업로드와 프레임 완료 후 리소스 회수를 검증합니다. RTX 3080에서는 확장을 활성화한 디바이스로 H.264·HEVC의 Y·UV 플레인을 읽어 소프트웨어 디코딩 결과와 비교합니다. 외부 슬롯이 모두 사용 중일 때의 프레임 드롭, 완료된 슬롯의 재사용, 스트림 제거 및 언로드 후 리소스 해제도 확인합니다. 제로카피를 끄거나 확장 없이 디바이스를 생성하면 CPU 스테이징을 검증합니다. `-DUZCV_ENABLE_CUDA_VULKAN=OFF`에서도 제로카피를 요청해 폴백을 확인할 수 있습니다. `-DUZCV_ENABLE_VULKAN=OFF`에서는 이 테스트가 빌드와 CTest 등록에서 빠집니다.
 
 벤치마크 실행 예:
 
