@@ -12,7 +12,7 @@
 2. **동적 멀티 스트림 (`1..N`)**: `uzcv_stream_t` 핸들 기반으로 단일 네이티브 엔진에서 다수 스트림을 독립적으로 생성·관리하며, 바운디드 저지연 큐와 논블로킹 펜스 기반 D3D12 슬롯 회수를 적용합니다.
 3. **크로스 그래픽 API 제로카피**:
    - **Direct3D 12 (Windows — M1/M2 검증 완료)**: `D3D12VA` 직접 복사 및 `CUDA–D3D12 Interop`(`nvcuda.dll` 동적 로드, MIT), 하드웨어 인터롭 불가 시 CPU 스테이징 NV12 자동 폴백
-   - **Metal (macOS / iOS / visionOS — M3 예정)**: `VideoToolbox` (`CVPixelBufferRef`) → `CVMetalTextureCache` → `MTLBlitCommandEncoder`
+   - **Metal (macOS / iOS — M3 구현)**: `VideoToolbox` (`CVPixelBufferRef`) → `CVMetalTextureCache` → `MTLBlitCommandEncoder`. CPU 스테이징 NV12/RGBA 폴백을 지원합니다.
    - **Vulkan (Windows x64 — M4 2단계 CTest 검증 완료)** — `VK_KHR_external_memory_win32`를 통한 CUDA 외부 메모리 NV12 제로카피와 CPU 스테이징 NV12/RGBA 업로드
 4. **커스텀 셰이더 친화적 NV12 노출 및 UPM 배포**: `YTexture`(`R8`) + `UVTexture`(`RG16`) + 색 공간 메타데이터(`BT.709` / `BT.601` / `BT.2020`, `Limited` / `Full`)를 직접 노출해 [`NV12Decode.hlsl`](../packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl), `DualFisheyeSkybox`, URP/HDRP 셰이더와 매끄럽게 결합합니다.
 
@@ -52,17 +52,17 @@ flowchart TB
 
 ---
 
-## 3. M1, M2, M4 구현 현황
+## 3. M1–M4 구현 현황
 
 - **네이티브 코어 (`native/`)**:
   - [`native/include/uzcv_api.h`](../native/include/uzcv_api.h) — 버전 관리되는 공용 C ABI (`UZCV_ABI_VERSION 1`, 동적 핸들, `uzcv_push_packet`, `uzcv_open_url`, NV12/RGBA 텍스처 바인딩, 통계)
   - [`native/src/UzcvInternal.h`](../native/src/UzcvInternal.h), [`StreamManager.cpp`](../native/src/StreamManager.cpp), [`UzcvPlugin.cpp`](../native/src/UzcvPlugin.cpp) — 스트림 관리, Unity 플러그인 생명 주기 및 렌더 이벤트 연동
-  - [`native/src/StreamDecoder.h`](../native/src/StreamDecoder.h) / [`StreamDecoder.cpp`](../native/src/StreamDecoder.cpp) — FFmpeg 8.1 하드웨어 디코더 폴백, D3D12VA, CUDA–D3D12 및 CUDA–Vulkan 연동
+  - [`native/src/StreamDecoder.h`](../native/src/StreamDecoder.h) / [`StreamDecoder.cpp`](../native/src/StreamDecoder.cpp) — FFmpeg 8.1 하드웨어 디코더 폴백, D3D12VA, CUDA–D3D12, CUDA–Vulkan 및 VideoToolbox 연동
   - [`native/src/UrlInputWorker.h`](../native/src/UrlInputWorker.h) / [`UrlInputWorker.cpp`](../native/src/UrlInputWorker.cpp) — `libavformat` 기반 비동기 URL/로컬 파일 디먹싱 및 Annex-B 변환 (`uzcv_open_url`)
   - [`native/src/FrameQueue.h`](../native/src/FrameQueue.h), [`PluginLog.h`](../native/src/PluginLog.h) / [`PluginLog.cpp`](../native/src/PluginLog.cpp), [`PlatformBase.h`](../native/src/PlatformBase.h)
   - [`native/src/RenderAPI.h`](../native/src/RenderAPI.h) / [`RenderAPI.cpp`](../native/src/RenderAPI.cpp), [`RenderAPI_D3D12.cpp`](../native/src/RenderAPI_D3D12.cpp), [`RenderAPI_D3D11.cpp`](../native/src/RenderAPI_D3D11.cpp), [`RenderAPI_Vulkan.cpp`](../native/src/RenderAPI_Vulkan.cpp), [`RenderAPI_Metal.mm`](../native/src/RenderAPI_Metal.mm)
   - `native/src/Unity/` — 공식 Unity PluginAPI 인터페이스 헤더
-  - [`native/CMakeLists.txt`](../native/CMakeLists.txt), [`native/tests/CMakeLists.txt`](../native/tests/CMakeLists.txt) — Windows x64 DLL 빌드, C11 ABI 테스트([`uzcv_c_abi_test.c`](../native/tests/uzcv_c_abi_test.c)), D3D12 통합 스모크 테스트([`uzcv_smoke_test.cpp`](../native/tests/uzcv_smoke_test.cpp)), Vulkan GPU 읽기 테스트([`uzcv_vulkan_test.cpp`](../native/tests/uzcv_vulkan_test.cpp)), 멀티 스트림 벤치마크([`uzcv_benchmark.cpp`](../native/tests/uzcv_benchmark.cpp))
+  - [`native/CMakeLists.txt`](../native/CMakeLists.txt), [`native/tests/CMakeLists.txt`](../native/tests/CMakeLists.txt) — Windows x64 DLL, macOS 번들 및 iOS 정적 라이브러리 빌드, Windows용 C11 ABI 테스트([`uzcv_c_abi_test.c`](../native/tests/uzcv_c_abi_test.c)), D3D12 통합 스모크 테스트([`uzcv_smoke_test.cpp`](../native/tests/uzcv_smoke_test.cpp)), Vulkan GPU 읽기 테스트([`uzcv_vulkan_test.cpp`](../native/tests/uzcv_vulkan_test.cpp)), 멀티 스트림 벤치마크([`uzcv_benchmark.cpp`](../native/tests/uzcv_benchmark.cpp))
 - **Unity 6 UPM 패키지 (`packages/com.paiams.zerocopy-video/`)**:
   - [`package.json`](../packages/com.paiams.zerocopy-video/package.json) — Unity `6000.0+` UPM 매니페스트 및 샘플 정의
   - `Runtime/` — [`UzcvNative.cs`](../packages/com.paiams.zerocopy-video/Runtime/UzcvNative.cs), [`ZeroCopyVideoStream.cs`](../packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoStream.cs), [`ZeroCopyVideoPlayer.cs`](../packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoPlayer.cs)
@@ -82,13 +82,18 @@ flowchart TB
 2. **[완료] M2 — `libavformat` 온보딩 어댑터 (`uzcv_open_url`) + Unity 6 UPM C# Runtime + 벤치마크**
    - `UrlInputWorker`가 MP4 / RTSP / SRT / UDP / RTMP / HTTP를 비동기로 열고 H.264/HEVC를 Annex-B로 전달합니다. `UZCV_CODEC_AUTO`는 코덱을 확인한 뒤 디코더를 시작하며, 탐색 가능한 로컬 파일은 패킷 타임스탬프에 맞춰 재생합니다.
    - UPM `Runtime/`의 `ZeroCopyVideoStream`·`ZeroCopyVideoPlayer`, `Samples~/CustomSdkAdapter`, `UnitySample/` 4스트림 씬, 그리고 RTX 3080 1080p60 멀티 스트림 벤치마크(`uzcv_benchmark`)를 완료했습니다.
-3. **[예정] M3 — Metal 백엔드 (`VideoToolbox` + `CVMetalTextureCache`)**
-   - `RenderAPI_Metal.mm` NV12 제로카피 구현 및 macOS/iOS 빌드
+3. **[구현 완료] M3 — Metal 백엔드 (`VideoToolbox` + `CVMetalTextureCache`)**
+   - Apple의 `AUTO` 구성은 VideoToolbox를 먼저 시도하고, 초기화에 실패하면 소프트웨어 디코더를 사용합니다.
+   - Windows x64 회귀 테스트를 통과했습니다. macOS/iOS 빌드와 GPU 동작은 Apple 하드웨어에서 아직 검증하지 않았습니다.
 4. **M4 — Vulkan 백엔드**
    - [x] 1단계 — `vkCmdCopyBufferToImage`를 사용하는 멀티 스트림 NV12/RGBA 업로드를 Windows의 NVIDIA GeForce RTX 3080에서 검증했습니다.
    - [x] 2단계 — Windows x64용 CUDA 외부 메모리 NV12 제로카피를 구현하고 RTX 3080에서 H.264·HEVC 동시 읽기를 CTest로 검증했습니다.
    - [ ] Unity Vulkan Player 종단 간 검증. Unity가 생성한 논리 디바이스에 `VK_KHR_external_memory_win32`가 활성화되어야 합니다.
    - [ ] 동일한 외부 슬롯 인터페이스를 Linux(`VK_KHR_external_memory_fd` / DMA-BUF)와 Android(`VK_ANDROID_external_memory_android_hardware_buffer` / AHardwareBuffer)로 확장.
+
+Metal 백엔드는 VideoToolbox의 8비트 NV12 버퍼에서 Y·UV 플레인 두 개를 Metal 텍스처로 가져와 Unity의 커맨드 버퍼에 GPU 복사를 기록합니다. 커맨드 버퍼가 아직 준비되지 않았으면 다음 렌더 이벤트에서 재시도합니다. GPU 작업이 끝날 때까지 커맨드 버퍼의 완료 핸들러가 두 `CVMetalTextureRef`, 픽셀 버퍼, FFmpeg 프레임과 복사 대상 텍스처를 유지합니다. 스트림 제거 후에도 완료 핸들러는 이 리소스의 수명만 관리합니다.
+
+플레인을 가져오지 못하면 보관한 FFmpeg 프레임을 CPU로 전송하고 공유 `MTLBuffer`를 거쳐 업로드합니다. 제로카피를 끈 경우, RGBA 출력, P010과 같은 비 NV12 입력도 CPU 스테이징을 사용합니다. 두 경로 모두 블릿으로 `MTLStorageModePrivate` 텍스처에 업로드할 수 있습니다.
 
 Vulkan 백엔드는 Unity가 제공한 커맨드 버퍼에 텍스처 복사를 기록합니다. 제로카피 경로에서는 CUDA가 Vulkan에서 내보낸 버퍼에 NV12 플레인을 기록하고, Vulkan이 그 버퍼에서 Unity의 Y·UV 이미지로 복사합니다. 스트림을 제거해도 이미 기록된 복사에 필요한 외부 메모리 슬롯과 스테이징 리소스는 Unity의 `safeFrameNumber`가 해당 프레임에 도달할 때까지 유지됩니다. 다음 렌더 이벤트에서 완료된 프레임의 리소스를 회수하며, 일반 렌더링과 스트림 제거 중에는 `vkDeviceWaitIdle`을 호출하지 않습니다.
 
@@ -137,3 +142,24 @@ ctest --test-dir $build -C Release --output-on-failure -V -R '^uzcv_vulkan_test$
   --h264 path\to\1080p60.h264 --streams 8 --frames 180 --fps 60 `
   --format nv12 --zero-copy 1 --backend auto
 ```
+
+<a id="apple-build"></a>
+
+### Apple 빌드 및 Unity 연동
+
+저장소 루트에서 CMake를 실행합니다. `FFMPEG_ROOT`에는 대상 SDK 및 아키텍처로 빌드한 FFmpeg 8.1의 `include/`와 `lib/`가 있어야 합니다. FFmpeg에서 VideoToolbox를 활성화하세요.
+
+```sh
+cmake -S native -B build/macos -DCMAKE_BUILD_TYPE=Release \
+  -DFFMPEG_ROOT=/path/to/ffmpeg-macos
+cmake --build build/macos --config Release
+
+cmake -S native -B build/ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS \
+  -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DUZCV_IOS_STATIC_LIBRARY=ON -DFFMPEG_ROOT=/path/to/ffmpeg-ios
+cmake --build build/ios --config Release
+```
+
+- **macOS**의 `UnityZeroCopyVideo.bundle`을 Unity의 `Assets/Plugins/macOS/` 아래에 두고 macOS용 플러그인으로 활성화합니다. FFmpeg 공유 라이브러리를 사용했다면 해당 dylib와 전이 의존성도 Unity에서 로드할 수 있도록 배치합니다. FFmpeg와 플러그인의 아키텍처는 Unity Editor 또는 Player와 일치해야 합니다.
+- **iOS**의 `libUnityZeroCopyVideo.a`를 Unity의 `Assets/Plugins/iOS/` 아래에 두고 iOS용 플러그인으로 활성화합니다. 생성된 Xcode 프로젝트의 UnityFramework 타깃에 FFmpeg 정적 라이브러리(`avformat`, `avcodec`, `swscale`, `avutil`)와 해당 FFmpeg 빌드의 전이 의존성을 링크합니다. Metal, CoreVideo, CoreMedia, VideoToolbox, CoreFoundation, Foundation, QuartzCore 프레임워크도 같은 타깃에 링크합니다.
+- iOS 정적 플러그인은 Unity에 렌더링 콜백을 등록해야 합니다. Objective-C++에서 `UnityPluginLoad`와 `UnityPluginUnload`를 `extern "C"`로 선언하고 프로젝트의 `UnityAppController` 등록 지점(`shouldAttachRenderDelegate`)에서 `UnityRegisterRenderingPluginV5(&UnityPluginLoad, &UnityPluginUnload)`를 호출합니다. [Unity의 iOS 등록 예제](https://github.com/Unity-Technologies/NativeRenderingPlugin/blob/master/UnityProject/Assets/Plugins/iOS/RegisterPlugin.mm)

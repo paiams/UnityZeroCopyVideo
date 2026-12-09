@@ -144,7 +144,7 @@ See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, D3
 | :--- | :--- | :--- |
 | Direct3D 12 (Windows x64) | D3D12VA and CUDA–D3D12 | Unity 6 and native CTest |
 | Vulkan (Windows x64) | CUDA external memory via `VK_KHR_external_memory_win32`, with CPU-staged fallback | Native CTest on RTX 3080. Unity Vulkan Player verification is pending and requires the extension on Unity's logical device. |
-| Metal (Apple platforms) | VideoToolbox and CVMetalTextureCache | Planned |
+| Metal (macOS and iOS) | VideoToolbox and `CVMetalTextureCache` for NV12, with CPU-staged NV12/RGBA fallback | Implemented. Apple compilation and GPU runtime verification pending. |
 
 On Windows, configure with `-DUZCV_ENABLE_VULKAN=ON` and provide `VULKAN_INCLUDE_DIR` if CMake cannot find `vulkan/vulkan.h`. To build CUDA–Vulkan interop, enable `UZCV_ENABLE_CUDA_VULKAN` and point `CUDA_INCLUDE_DIR` to the directory containing `cuda.h`. The native `uzcv_vulkan_test` loads `vulkan-1.dll` at runtime and checks H.264 and HEVC NV12 GPU readback, CPU-staged fallback, and frame-safe resource retirement.
 
@@ -152,6 +152,23 @@ On Windows, configure with `-DUZCV_ENABLE_VULKAN=ON` and provide `VULKAN_INCLUDE
 - **UPM C# Runtime**: [`ZeroCopyVideoStream.cs`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoStream.cs), [`ZeroCopyVideoPlayer.cs`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoPlayer.cs), [`UzcvNative.cs`](packages/com.paiams.zerocopy-video/Runtime/UzcvNative.cs)
 - **Reusable NV12 Shader Include**: [`packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl`](packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl)
 - **Custom SDK Adapter Sample**: [`packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/README.md`](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/README.md)
+
+### Build for macOS and iOS
+
+Use Xcode and an FFmpeg 8.1 build with VideoToolbox enabled for the target SDK and architecture. Run these commands from the repository root.
+
+```sh
+cmake -S native -B build/macos -DCMAKE_BUILD_TYPE=Release \
+  -DFFMPEG_ROOT=/path/to/ffmpeg-macos
+cmake --build build/macos --config Release
+
+cmake -S native -B build/ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS \
+  -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DUZCV_IOS_STATIC_LIBRARY=ON -DFFMPEG_ROOT=/path/to/ffmpeg-ios
+cmake --build build/ios --config Release
+```
+
+The macOS build produces `UnityZeroCopyVideo.bundle`. The iOS build produces `libUnityZeroCopyVideo.a` and Unity resolves its P/Invokes via `__Internal`. See the [Apple build and Unity integration instructions](docs/ARCHITECTURE.md#apple-build) for native dependencies and iOS rendering plugin registration.
 
 ---
 
@@ -182,7 +199,7 @@ UnityZeroCopyVideo/
 - [x] Core C++ extraction from `Insta360StreamPlugin` & UPM skeleton
 - [x] **M1**: Dynamic multi-stream C API (`uzcv_api.h`), Windows D3D12VA & CUDA–D3D12 zero-copy, fence-driven slot retirement, and CTest suite
 - [x] **M2**: `libavformat` onboarding adapter (`uzcv_open_url`), Unity 6 C# UPM runtime, `CustomSdkAdapter` sample, `UnitySample/` 4-stream scene, and `uzcv_benchmark`
-- [ ] **M3**: Metal zero-copy backend (`VideoToolbox` + `CVMetalTextureCache`)
+- [x] **M3**: Metal zero-copy backend (`VideoToolbox` + `CVMetalTextureCache`) and CPU-staged NV12/RGBA uploads. Windows x64 regression tests passed. macOS/iOS compilation and GPU runtime remain unverified on Apple hardware.
 - **M4 — Vulkan backend**
   - [x] Stage 1 — CPU-staged multi-stream NV12/RGBA uploads via `vkCmdCopyBufferToImage`, verified on Windows with an NVIDIA GeForce RTX 3080.
   - [x] Stage 2 — CUDA external-memory NV12 zero-copy on Windows x64, verified by CTest on an NVIDIA GeForce RTX 3080.

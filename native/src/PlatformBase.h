@@ -4,6 +4,9 @@
 
 #include <stddef.h>
 
+#if defined(__APPLE__)
+	#include <TargetConditionals.h>
+#endif
 
 // Which platform we are on?
 // UNITY_WIN - Windows (regular win32)
@@ -23,7 +26,7 @@
         #define UNITY_TVOS 1
     #elif TARGET_OS_IOS
         #define UNITY_IOS 1
-	#else
+	#elif TARGET_OS_OSX
 		#define UNITY_OSX 1
 	#endif
 #elif defined(__ANDROID__)
@@ -53,7 +56,12 @@
 	#ifndef SUPPORT_VULKAN
 		#define SUPPORT_VULKAN 0
 	#endif
-#elif UNITY_IOS || UNITY_TVOS || UNITY_ANDROID || UNITY_WEBGL
+#elif defined(__APPLE__)
+	#define SUPPORT_OPENGL_UNIFIED 0
+	#if UNITY_IOS || UNITY_TVOS || UNITY_OSX
+		#define SUPPORT_METAL 1
+	#endif
+#elif UNITY_ANDROID || UNITY_WEBGL
 	#ifndef SUPPORT_OPENGL_ES
 		#define SUPPORT_OPENGL_ES 1
 	#endif
@@ -61,7 +69,7 @@
 	#ifndef SUPPORT_VULKAN
 		#define SUPPORT_VULKAN 0
 	#endif
-#elif UNITY_OSX || UNITY_LINUX
+#elif UNITY_LINUX
 	#define SUPPORT_OPENGL_UNIFIED 1
 	#define SUPPORT_OPENGL_CORE 1
 #elif UNITY_EMBEDDED_LINUX
@@ -74,12 +82,6 @@
 	#define SUPPORT_OPENGL_UNIFIED 1
 	#define SUPPORT_OPENGL_ES 1
 #endif
-
-#if UNITY_IOS || UNITY_TVOS || UNITY_OSX
-	#define SUPPORT_METAL 1
-#endif
-
-
 
 // COM-like Release macro
 #ifndef SAFE_RELEASE

@@ -144,7 +144,7 @@ int32_t on_sdk_packet(uzcv_stream_t stream, const uint8_t* data, size_t size, in
 | :--- | :--- | :--- |
 | Direct3D 12 (Windows x64) | D3D12VA, CUDA–D3D12 | Unity 6 및 네이티브 CTest |
 | Vulkan (Windows x64) | `VK_KHR_external_memory_win32`를 통한 CUDA 외부 메모리, CPU 스테이징 폴백 | RTX 3080에서 네이티브 CTest 통과. Unity Vulkan Player 검증은 Unity의 논리 디바이스에 해당 확장이 활성화되어야 진행할 수 있습니다. |
-| Metal (Apple 플랫폼) | VideoToolbox, CVMetalTextureCache | 예정 |
+| Metal (macOS 및 iOS) | VideoToolbox와 `CVMetalTextureCache`를 이용한 NV12 제로카피, CPU 스테이징 NV12/RGBA 폴백 | 구현 완료. Apple 환경에서 빌드 및 GPU 동작 검증 예정. |
 
 Windows에서 Vulkan 백엔드를 빌드하려면 `-DUZCV_ENABLE_VULKAN=ON`을 지정하세요. CMake가 `vulkan/vulkan.h`를 찾지 못하면 `VULKAN_INCLUDE_DIR`에 헤더 경로를 지정하세요. CUDA–Vulkan을 빌드하려면 `UZCV_ENABLE_CUDA_VULKAN`을 켜고 `CUDA_INCLUDE_DIR`에 `cuda.h`가 들어 있는 디렉터리를 지정하세요. 네이티브 테스트 `uzcv_vulkan_test`는 실행 시 `vulkan-1.dll`을 불러와 H.264·HEVC NV12 GPU 픽셀, CPU 스테이징 폴백, 프레임 완료 후 리소스 회수를 검증합니다.
 
@@ -152,6 +152,23 @@ Windows에서 Vulkan 백엔드를 빌드하려면 `-DUZCV_ENABLE_VULKAN=ON`을 �
 - **UPM C# 런타임**: [`ZeroCopyVideoStream.cs`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoStream.cs), [`ZeroCopyVideoPlayer.cs`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoPlayer.cs), [`UzcvNative.cs`](packages/com.paiams.zerocopy-video/Runtime/UzcvNative.cs)
 - **공통 NV12 셰이더 헤더**: [`packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl`](packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl)
 - **커스텀 SDK 어댑터 샘플**: [`packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/README.md`](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/README.md)
+
+### macOS 및 iOS 빌드
+
+Xcode와 대상 SDK 및 아키텍처에 맞춰 VideoToolbox를 활성화한 FFmpeg 8.1이 필요합니다. 저장소 루트에서 실행하세요.
+
+```sh
+cmake -S native -B build/macos -DCMAKE_BUILD_TYPE=Release \
+  -DFFMPEG_ROOT=/path/to/ffmpeg-macos
+cmake --build build/macos --config Release
+
+cmake -S native -B build/ios -G Xcode -DCMAKE_SYSTEM_NAME=iOS \
+  -DCMAKE_OSX_SYSROOT=iphoneos -DCMAKE_OSX_ARCHITECTURES=arm64 \
+  -DUZCV_IOS_STATIC_LIBRARY=ON -DFFMPEG_ROOT=/path/to/ffmpeg-ios
+cmake --build build/ios --config Release
+```
+
+macOS에서는 `UnityZeroCopyVideo.bundle`을, iOS에서는 `libUnityZeroCopyVideo.a`를 생성합니다. iOS Player는 `__Internal`로 네이티브 함수를 호출합니다. 의존 라이브러리와 iOS 렌더링 플러그인 등록 방법은 [Apple 빌드 및 Unity 연동](docs/ARCHITECTURE.md#apple-build)을 참고하세요.
 
 ---
 
@@ -182,7 +199,7 @@ UnityZeroCopyVideo/
 - [x] `Insta360StreamPlugin` 코어 C++ 추출 및 UPM 스캐폴딩
 - [x] **M1**: 동적 멀티 스트림 C API(`uzcv_api.h`), Windows D3D12VA 및 CUDA–D3D12 제로카피, 펜스 기반 슬롯 회수, CTest 스위트
 - [x] **M2**: `libavformat` 온보딩 어댑터(`uzcv_open_url`), Unity 6 C# UPM 런타임, `CustomSdkAdapter` 샘플, `UnitySample/` 4스트림 씬, `uzcv_benchmark`
-- [ ] **M3**: Metal 제로카피 백엔드 (`VideoToolbox` + `CVMetalTextureCache`)
+- [x] **M3**: Metal 제로카피 백엔드(`VideoToolbox` + `CVMetalTextureCache`)와 CPU 스테이징 NV12/RGBA 업로드를 구현했습니다. Windows x64 회귀 테스트를 통과했습니다. macOS/iOS 빌드와 GPU 동작은 Apple 하드웨어에서 아직 검증하지 않았습니다.
 - **M4 — Vulkan 백엔드**
   - [x] 1단계 — CPU 스테이징을 거친 멀티 스트림 NV12/RGBA 업로드를 `vkCmdCopyBufferToImage`로 구현하고 Windows의 NVIDIA GeForce RTX 3080에서 검증했습니다.
   - [x] 2단계 — Windows x64에서 CUDA 외부 메모리를 이용한 NV12 제로카피를 구현하고 NVIDIA GeForce RTX 3080에서 CTest로 검증했습니다.

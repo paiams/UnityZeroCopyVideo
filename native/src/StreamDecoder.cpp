@@ -8,6 +8,10 @@
 #include <limits>
 #include <string>
 
+#if defined(__APPLE__)
+#include <CoreVideo/CVPixelBuffer.h>
+#endif
+
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -38,6 +42,23 @@ extern "C"
 
 namespace
 {
+#if defined(__APPLE__)
+struct MetalVideoToolboxFrame
+{
+    MetalVideoToolboxFrame(const AVFrame* source, CVPixelBufferRef pixelBuffer)
+        : pixelBuffer(CVPixelBufferRetain(pixelBuffer)), frame(av_frame_clone(source)) {}
+
+    ~MetalVideoToolboxFrame()
+    {
+        av_frame_free(&frame);
+        CVPixelBufferRelease(pixelBuffer);
+    }
+
+    const CVPixelBufferRef pixelBuffer;
+    AVFrame* frame;
+};
+#endif
+
 #ifdef _WIN32
 bool ConfigureSeparateD3D12Output(AVCodecContext* context)
 {
@@ -668,9 +689,14 @@ bool StreamDecoder::Start(const uzcv_stream_config_t& config, void* sharedD3D12D
     codec_ = avcodec_find_decoder(config.codec == UZCV_CODEC_HEVC ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
     backendCount_ = backendCursor_ = 0;
     const auto preferredBackend = static_cast<uzcv_backend_t>(config.preferred_backend);
+#if defined(__APPLE__)
+    metalZeroCopyEnabled_ = config.enable_zero_copy != 0 && outputFormat_ == UZCV_FORMAT_NV12;
+    const uzcv_backend_t priority[] = {UZCV_BACKEND_METAL, UZCV_BACKEND_SOFTWARE};
+#else
     uzcv_backend_t priority[] = {
         UZCV_BACKEND_CUDA, UZCV_BACKEND_D3D12VA, UZCV_BACKEND_D3D11VA, UZCV_BACKEND_SOFTWARE
     };
+#endif
 #ifdef _WIN32
     sharedD3D12Device_ = config.enable_zero_copy != 0 && outputFormat_ == UZCV_FORMAT_NV12
         ? sharedD3D12Device : nullptr;
@@ -738,7 +764,11 @@ bool StreamDecoder::OpenNextBackend()
 
 bool StreamDecoder::OpenBackend(uzcv_backend_t backend)
 {
+#if defined(__APPLE__)
+    if (backend != UZCV_BACKEND_METAL && backend != UZCV_BACKEND_SOFTWARE)
+#else
     if (backend == UZCV_BACKEND_VULKAN || backend == UZCV_BACKEND_METAL)
+#endif
         return false;
 
     codecCtx_ = avcodec_alloc_context3(codec_);
@@ -752,10 +782,14 @@ bool StreamDecoder::OpenBackend(uzcv_backend_t backend)
     codecCtx_->thread_count = backend == UZCV_BACKEND_SOFTWARE ? 2 : 1;
     if (backend != UZCV_BACKEND_SOFTWARE)
     {
+#if defined(__APPLE__)
+        const auto device = AV_HWDEVICE_TYPE_VIDEOTOOLBOX;
+#else
         constexpr AVHWDeviceType deviceTypes[] = {
             AV_HWDEVICE_TYPE_CUDA, AV_HWDEVICE_TYPE_D3D12VA, AV_HWDEVICE_TYPE_D3D11VA
         };
         const auto device = deviceTypes[backend - UZCV_BACKEND_CUDA];
+#endif
         for (int i = 0; const auto* config = avcodec_get_hw_config(codec_, i); ++i)
         {
             if (config->device_type == device && (config->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
@@ -1079,15 +1113,37 @@ bool StreamDecoder::PublishFrame()
     const auto timestamp = frame_->best_effort_timestamp;
     const auto ptsUs = timestamp == AV_NOPTS_VALUE ? UZCV_PTS_UNKNOWN : timestamp;
     const auto frameIndex = frames_.GetProducedCount() - producedAtStart_ + 1;
-#ifdef _WIN32
-    auto publishGpuFrame = [&](std::shared_ptr<DecodedFrameBuffer> output) {
+#if defined(_WIN32) || defined(__APPLE__)
+    auto publishGpuFrame = [&](std::shared_ptr<DecodedFrameBuffer> output, bool fullRange) {
         output->colorSpace = StreamColorspace(SwsColorspace(frame_->colorspace));
-        output->fullRange = frame_->color_range == AVCOL_RANGE_JPEG;
+        output->fullRange = fullRange;
         output->ptsUs = ptsUs;
         output->frameIndex = frameIndex;
         frames_.PushReady(std::move(output));
         return true;
     };
+#endif
+#if defined(__APPLE__)
+    const auto pixelBuffer = frame_->format == AV_PIX_FMT_VIDEOTOOLBOX
+        ? reinterpret_cast<CVPixelBufferRef>(frame_->data[3]) : nullptr;
+    const auto pixelFormat = pixelBuffer ? CVPixelBufferGetPixelFormatType(pixelBuffer) : 0;
+    const bool fullRangeNv12 = pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange;
+    if (metalZeroCopyEnabled_ && !IsRenderCopyDisabled() && frame_->width > 0 && frame_->height > 0 &&
+        (fullRangeNv12 || pixelFormat == kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) &&
+        CVPixelBufferGetPlaneCount(pixelBuffer) == 2)
+    {
+        auto owner = std::make_shared<MetalVideoToolboxFrame>(frame_, pixelBuffer);
+        if (owner->frame)
+        {
+            auto output = frames_.AcquireGpuFrameBuffer(frame_->width, frame_->height, GpuFrameType::MetalCVPixelBuffer);
+            output->gpuTexture = owner->pixelBuffer;
+            output->gpuFrameOwner = std::move(owner);
+            return publishGpuFrame(std::move(output),
+                frame_->color_range == AVCOL_RANGE_UNSPECIFIED ? fullRangeNv12 : frame_->color_range == AVCOL_RANGE_JPEG);
+        }
+    }
+#endif
+#ifdef _WIN32
 #ifdef UZCV_CUDA_VULKAN
     if (cudaVulkanTransfer_ && IsRenderCopyDisabled())
         cudaVulkanTransfer_.reset();
@@ -1116,9 +1172,9 @@ bool StreamDecoder::PublishFrame()
                 if (result == VulkanExternalMemoryCapability::AcquireResult::Acquired &&
                     cudaVulkanTransfer_->Copy(*slot, *frame_, uvRowBytes, uvHeight))
                 {
-                    auto output = frames_.AcquireGpuFrameBuffer(width, height);
+                    auto output = frames_.AcquireGpuFrameBuffer(width, height, GpuFrameType::Vulkan);
                     output->vulkanFrameOwner = std::move(slot);
-                    return publishGpuFrame(std::move(output));
+                    return publishGpuFrame(std::move(output), frame_->color_range == AVCOL_RANGE_JPEG);
                 }
             }
             catch (const std::bad_alloc&)
@@ -1156,11 +1212,11 @@ bool StreamDecoder::PublishFrame()
 
             if (cudaTransfer_)
             {
-                auto output = frames_.AcquireGpuFrameBuffer(width, height);
+                auto output = frames_.AcquireGpuFrameBuffer(width, height, GpuFrameType::D3D12);
                 if (cudaTransfer_->Copy(device, *frame_, *output))
                 {
                     if (output->gpuFrameOwner)
-                        return publishGpuFrame(std::move(output));
+                        return publishGpuFrame(std::move(output), frame_->color_range == AVCOL_RANGE_JPEG);
                     frames_.Drop(std::move(output));
                     return true;
                 }
@@ -1185,13 +1241,13 @@ bool StreamDecoder::PublishFrame()
                 auto ownedFrame = std::shared_ptr<AVFrame>(av_frame_alloc(), [](AVFrame* f) { av_frame_free(&f); });
                 if (!ownedFrame || av_frame_ref(ownedFrame.get(), frame_) < 0)
                     return false;
-                auto output = frames_.AcquireGpuFrameBuffer(frame_->width, frame_->height);
+                auto output = frames_.AcquireGpuFrameBuffer(frame_->width, frame_->height, GpuFrameType::D3D12);
                 output->gpuTexture = d3dFrame->texture;
                 output->gpuSubresourceIndex = d3dFrame->subresource_index;
                 output->gpuSyncFence = d3dFrame->sync_ctx.fence;
                 output->gpuSyncFenceValue = d3dFrame->sync_ctx.fence_value;
                 output->gpuFrameOwner = std::move(ownedFrame);
-                return publishGpuFrame(std::move(output));
+                return publishGpuFrame(std::move(output), frame_->color_range == AVCOL_RANGE_JPEG);
             }
         }
     }
@@ -1210,6 +1266,10 @@ bool StreamDecoder::PublishFrame()
     auto format = static_cast<AVPixelFormat>(source->format);
     const auto range = source->color_range != AVCOL_RANGE_UNSPECIFIED ? source->color_range : frame_->color_range;
     bool fullRange = range == AVCOL_RANGE_JPEG;
+#if defined(__APPLE__)
+    if (range == AVCOL_RANGE_UNSPECIFIED)
+        fullRange = fullRangeNv12;
+#endif
     switch (format)
     {
         case AV_PIX_FMT_YUVJ420P: format = AV_PIX_FMT_YUV420P; fullRange = true; break;
@@ -1272,6 +1332,19 @@ bool StreamDecoder::PublishFrame()
     frames_.PushReady(std::move(output));
     return true;
 }
+
+#if defined(__APPLE__)
+bool StreamDecoder::TransferMetalNV12(const DecodedFrameBuffer& frame, AVFrame* destination)
+{
+    if (!destination || frame.gpuFrameType != GpuFrameType::MetalCVPixelBuffer || !frame.gpuFrameOwner)
+        return false;
+
+    const auto& owner = *static_cast<const MetalVideoToolboxFrame*>(frame.gpuFrameOwner.get());
+    return av_hwframe_transfer_data(destination, owner.frame, 0) >= 0 &&
+        destination->format == AV_PIX_FMT_NV12 &&
+        destination->width == frame.width && destination->height == frame.height;
+}
+#endif
 
 void StreamDecoder::FreeResources()
 {

@@ -61,6 +61,12 @@ public:
 
 	// Copy GPU-resident NV12 from a planar texture or two separate plane textures into Unity textures.
 	enum class CopyResult { Submitted, Pending, Failed };
+	virtual CopyResult CopyMetalNV12TextureForStream(int, void*, const std::shared_ptr<void>&,
+		void*, void*, int, int)
+	{
+		return CopyResult::Failed;
+	}
+
 	virtual CopyResult CopyVulkanNV12TextureForStream(const std::shared_ptr<VulkanExternalMemorySlot>&,
 		void*, void*, int, int)
 	{

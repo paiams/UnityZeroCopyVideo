@@ -186,11 +186,36 @@ void RenderStream(RenderAPI& api, uzcv_stream_t handle, StreamEntry& entry)
     }
 
     bool submitted = false;
-    if (frame->isGpuFrame)
+    bool zeroCopy = frame->gpuFrameType != GpuFrameType::None;
+#if defined(__APPLE__)
+    if (frame->gpuFrameType == GpuFrameType::MetalCVPixelBuffer)
+    {
+        const auto result = api.CopyMetalNV12TextureForStream(handle, frame->gpuTexture, frame->gpuFrameOwner,
+            binding.texture, binding.uvTexture, binding.width, binding.height);
+        if (result == RenderAPI::CopyResult::Pending)
+        {
+            queue.RetryLatest(std::move(frame), generation);
+            return;
+        }
+        submitted = result == RenderAPI::CopyResult::Submitted;
+        if (!submitted)
+        {
+            zeroCopy = false;
+            const auto freeFrame = [](AVFrame* frame) { av_frame_free(&frame); };
+            std::unique_ptr<AVFrame, decltype(freeFrame)> staged(av_frame_alloc(), freeFrame);
+            if (StreamDecoder::TransferMetalNV12(*frame, staged.get()))
+                submitted = api.UploadNV12TextureForStream(handle, binding.texture, binding.uvTexture,
+                    binding.width, binding.height, staged->data[0], staged->linesize[0],
+                    staged->data[1], staged->linesize[1]);
+        }
+    }
+    else
+#endif
+    if (zeroCopy)
     {
         if (!decoder.IsRenderCopyDisabled())
         {
-            const auto result = frame->vulkanFrameOwner
+            const auto result = frame->gpuFrameType == GpuFrameType::Vulkan
                 ? api.CopyVulkanNV12TextureForStream(frame->vulkanFrameOwner,
                     binding.texture, binding.uvTexture, binding.width, binding.height)
                 : api.CopyD3D12NV12TextureForStream(handle,
@@ -205,7 +230,7 @@ void RenderStream(RenderAPI& api, uzcv_stream_t handle, StreamEntry& entry)
             submitted = result == RenderAPI::CopyResult::Submitted;
             if (!submitted)
             {
-                if (frame->vulkanFrameOwner)
+                if (frame->gpuFrameType == GpuFrameType::Vulkan)
                     decoder.DisableVulkanCopy("UnityZeroCopyVideo: Vulkan external NV12 recording failed. Using staged uploads.\n");
                 else
                     decoder.DisableRenderCopy();
@@ -223,7 +248,7 @@ void RenderStream(RenderAPI& api, uzcv_stream_t handle, StreamEntry& entry)
 
     if (submitted)
     {
-        decoder.NotifyFrameRendered(frame->isGpuFrame);
+        decoder.NotifyFrameRendered(zeroCopy);
         queue.Recycle(std::move(frame));
     }
     else

@@ -35,6 +35,9 @@ public:
     bool IsRenderCopyDisabled() const { return renderCopyFailed_.load(); }
     void DisableRenderCopy() { renderCopyFailed_ = true; zeroCopyActive_ = false; }
     void DisableVulkanCopy(const char* message);
+#if defined(__APPLE__)
+    static bool TransferMetalNV12(const DecodedFrameBuffer& frame, AVFrame* destination);
+#endif
 
 private:
     struct Work
@@ -85,6 +88,9 @@ private:
     AVFrame* swFrame_ = nullptr;
     SwsContext* sws_ = nullptr;
     uzcv_output_format_t outputFormat_ = UZCV_FORMAT_RGBA;
+#if defined(__APPLE__)
+    bool metalZeroCopyEnabled_ = false;
+#endif
     void* sharedD3D12Device_ = nullptr;
     bool usingSharedD3D12Device_ = false;
     std::shared_ptr<CudaD3D12Transfer> cudaTransfer_;

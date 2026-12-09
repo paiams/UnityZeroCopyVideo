@@ -86,7 +86,7 @@ public:
         return frame;
     }
 
-    std::shared_ptr<DecodedFrameBuffer> AcquireGpuFrameBuffer(int width, int height)
+    std::shared_ptr<DecodedFrameBuffer> AcquireGpuFrameBuffer(int width, int height, GpuFrameType type)
     {
         if (width <= 0 || height <= 0)
             return nullptr;
@@ -99,7 +99,7 @@ public:
         frame->uvHeight = height / 2 + height % 2;
         frame->stride = frame->yStride = frame->uvStride = 0;
         frame->format = UZCV_FORMAT_NV12;
-        frame->isGpuFrame = true;
+        frame->gpuFrameType = type;
         frame->colorSpace = UZCV_CS_BT709;
         frame->fullRange = 0;
         frame->ptsUs = UZCV_PTS_UNKNOWN;
@@ -230,7 +230,7 @@ private:
     {
         frame.gpuFrameOwner.reset();
         frame.vulkanFrameOwner.reset();
-        frame.isGpuFrame = false;
+        frame.gpuFrameType = GpuFrameType::None;
         frame.gpuTexture = nullptr;
         frame.gpuUvTexture = nullptr;
         frame.gpuSubresourceIndex = 0;

@@ -83,7 +83,11 @@ namespace UnityZeroCopyVideo
         public const long PtsUnknown = long.MinValue;
         public const int RenderEventUpdate = 1;
 
+#if UNITY_IOS && !UNITY_EDITOR
+        private const string Library = "__Internal";
+#else
         private const string Library = "UnityZeroCopyVideo";
+#endif
         private static readonly UzcvLogCallback UnityLogCallback = ForwardUnityLog;
 
         [DllImport(Library, CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]

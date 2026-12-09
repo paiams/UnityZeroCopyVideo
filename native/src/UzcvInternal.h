@@ -39,6 +39,8 @@ struct VulkanExternalMemoryCapability
         std::shared_ptr<VulkanExternalMemorySlot>& slot) = 0;
 };
 
+enum class GpuFrameType { None, D3D12, Vulkan, MetalCVPixelBuffer };
+
 struct DecodedFrameBuffer
 {
     std::vector<uint8_t> rgbaData;
@@ -57,7 +59,7 @@ struct DecodedFrameBuffer
     int64_t ptsUs = UZCV_PTS_UNKNOWN;
     uint64_t frameIndex = 0;
 
-    bool isGpuFrame = false;
+    GpuFrameType gpuFrameType = GpuFrameType::None;
     std::shared_ptr<void> gpuFrameOwner;
     std::shared_ptr<VulkanExternalMemorySlot> vulkanFrameOwner;
     void* gpuTexture = nullptr;
