@@ -13,7 +13,7 @@
 3. **크로스 그래픽 API 제로카피**:
    - **Direct3D 12 (Windows — M1/M2 검증 완료)**: `D3D12VA` 직접 복사 및 `CUDA–D3D12 Interop`(`nvcuda.dll` 동적 로드, MIT), 하드웨어 인터롭 불가 시 CPU 스테이징 NV12 자동 폴백
    - **Metal (macOS / iOS / visionOS — M3 예정)**: `VideoToolbox` (`CVPixelBufferRef`) → `CVMetalTextureCache` → `MTLBlitCommandEncoder`
-   - **Vulkan (Windows / Linux / Android — M4 예정)**: 1단계 CPU 스테이징(`vkCmdCopyBufferToImage`), 2단계 `Vulkan Video` / `DMA-BUF` / `AHardwareBuffer` 제로카피
+   - **Vulkan (Windows — M4 1단계 검증 완료)**: `vkCmdCopyBufferToImage`를 사용한 CPU 스테이징 NV12/RGBA 업로드
 4. **커스텀 셰이더 친화적 NV12 노출 및 UPM 배포**: `YTexture`(`R8`) + `UVTexture`(`RG16`) + 색 공간 메타데이터(`BT.709` / `BT.601` / `BT.2020`, `Limited` / `Full`)를 직접 노출해 [`NV12Decode.hlsl`](../packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl), `DualFisheyeSkybox`, URP/HDRP 셰이더와 매끄럽게 결합합니다.
 
 ### Non-Goals (명시적 비목표)
@@ -84,9 +84,11 @@ flowchart TB
    - UPM `Runtime/`의 `ZeroCopyVideoStream`·`ZeroCopyVideoPlayer`, `Samples~/CustomSdkAdapter`, `UnitySample/` 4스트림 씬, 그리고 RTX 3080 1080p60 멀티 스트림 벤치마크(`uzcv_benchmark`)를 완료했습니다.
 3. **[예정] M3 — Metal 백엔드 (`VideoToolbox` + `CVMetalTextureCache`)**
    - `RenderAPI_Metal.mm` NV12 제로카피 구현 및 macOS/iOS 빌드
-4. **[예정] M4 — Vulkan 백엔드**
-   - 1차: `vkCmdCopyBufferToImage` NV12 업로드 (Windows/Linux/Android)
-   - 2차: `Vulkan Video` / `DMA-BUF` / `AHardwareBuffer` 제로카피
+4. **M4 — Vulkan 백엔드**
+   - [x] 1단계 — `vkCmdCopyBufferToImage`를 사용하는 멀티 스트림 NV12/RGBA 업로드를 Windows의 NVIDIA GeForce RTX 3080에서 검증했습니다.
+   - [ ] 2단계 — `Vulkan Video` / `DMA-BUF` / `AHardwareBuffer` 제로카피.
+
+Vulkan 백엔드는 Unity가 제공한 커맨드 버퍼에 텍스처 복사를 기록합니다. 스트림을 제거해도 이미 기록된 복사에 필요한 스테이징 버퍼와 메모리는 Unity의 `safeFrameNumber`가 해당 프레임 번호에 도달할 때까지 유지합니다. 다음 렌더 이벤트에서 완료된 프레임의 리소스를 회수하며, 일반 렌더링 중에는 `vkDeviceWaitIdle`을 호출하지 않습니다.
 
 ---
 
@@ -117,6 +119,14 @@ ctest --test-dir $build -C Release --output-on-failure
 ```
 
 CUDA–D3D12 구성을 검증하려면 별도 빌드 디렉터리에서 `-DUZCV_ENABLE_CUDA_D3D12=ON` 및 `-DCUDA_INCLUDE_DIR=<cuda.h가 있는 경로>`를 지정한 다음 같은 빌드와 테스트 명령을 실행합니다. 테스트 빌드는 플러그인과 FFmpeg DLL을 각 실행 파일 옆에 복사합니다.
+
+`-DUZCV_ENABLE_VULKAN=ON`으로 Vulkan 백엔드를 활성화합니다. CMake가 Vulkan 헤더를 찾지 못하면 `-DVULKAN_INCLUDE_DIR=<vulkan/vulkan.h가 있는 include 디렉터리>`를 지정합니다. 백엔드와 네이티브 테스트가 활성화된 빌드에서는 Vulkan 드라이버가 설치된 Windows에서 아래 명령으로 GPU 테스트만 실행할 수 있습니다.
+
+```powershell
+ctest --test-dir $build -C Release --output-on-failure -V -R '^uzcv_vulkan_test$'
+```
+
+`uzcv_vulkan_test`는 `vulkan-1.dll`을 실행 시 불러오고, Unity Vulkan 인터페이스를 모의 구현해 실제 GPU에 NV12 두 스트림과 RGBA 한 스트림을 업로드합니다. 픽셀 읽기, 일반 렌더링 중 디바이스 대기 호출 0회, 스트림 제거 이후 펜스 완료 시점의 스테이징 회수, 플러그인 언로드 시 남은 스테이징 리소스 정리를 확인합니다. `-DUZCV_ENABLE_VULKAN=OFF`로 구성하면 이 테스트는 빌드와 CTest 등록에서 빠집니다.
 
 벤치마크 실행 예:
 

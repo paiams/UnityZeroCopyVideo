@@ -4,8 +4,8 @@
 
 **MIT open-source Unity 6 Zero-Copy Multi-Stream Decoder Backend for external camera, drone, robot, and custom network SDKs**
 
-[![Status](https://img.shields.io/badge/status-M2%20complete-brightgreen?style=flat-square)](#roadmap)
-[![Graphics](https://img.shields.io/badge/Graphics-D3D12%20(Verified)%20%7C%20Metal%20%7C%20Vulkan-5C2D91?style=flat-square)](#roadmap)
+[![Status](https://img.shields.io/badge/status-M4%20Stage%201%20complete-brightgreen?style=flat-square)](#roadmap)
+[![Graphics](https://img.shields.io/badge/Graphics-D3D12%20(Verified)%20%7C%20Vulkan%20(Stage%201%20Verified)%20%7C%20Metal-5C2D91?style=flat-square)](#roadmap)
 [![FFmpeg](https://img.shields.io/badge/FFmpeg-8.1%20LGPL-007808?style=flat-square)](#architecture)
 [![Unity](https://img.shields.io/badge/Unity-6000.0%2B-000000?style=flat-square)](#quickstart)
 [![License](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](#license)
@@ -140,6 +140,8 @@ int32_t on_sdk_packet(uzcv_stream_t stream, const uint8_t* data, size_t size, in
 
 See [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) for the full architecture, D3D12 slot retirement lifecycle, and CMake build/test instructions.
 
+On Windows, configure with `-DUZCV_ENABLE_VULKAN=ON` and point `VULKAN_INCLUDE_DIR` to the directory containing `vulkan/vulkan.h` if CMake needs help finding it. With native tests enabled, CTest registers `uzcv_vulkan_test` to verify GPU pixel readback and fence-driven staging retirement. The test loads `vulkan-1.dll` at runtime.
+
 - **Public C ABI**: [`native/include/uzcv_api.h`](native/include/uzcv_api.h)
 - **UPM C# Runtime**: [`ZeroCopyVideoStream.cs`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoStream.cs), [`ZeroCopyVideoPlayer.cs`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoPlayer.cs), [`UzcvNative.cs`](packages/com.paiams.zerocopy-video/Runtime/UzcvNative.cs)
 - **Reusable NV12 Shader Include**: [`packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl`](packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl)
@@ -156,7 +158,7 @@ UnityZeroCopyVideo/
 ├── native/
 │   ├── include/uzcv_api.h              # Versioned generic C ABI (UZCV_ABI_VERSION 1)
 │   ├── src/                            # StreamManager, StreamDecoder, UrlInputWorker, FrameQueue, RenderAPI
-│   └── tests/                          # C11 ABI test, D3D12 smoke test, uzcv_benchmark
+│   └── tests/                          # C11 ABI, D3D12 smoke, Vulkan GPU test, uzcv_benchmark
 ├── packages/
 │   └── com.paiams.zerocopy-video/      # Unity UPM package (Unity 6000.0+)
 │       ├── package.json
@@ -175,7 +177,9 @@ UnityZeroCopyVideo/
 - [x] **M1**: Dynamic multi-stream C API (`uzcv_api.h`), Windows D3D12VA & CUDA–D3D12 zero-copy, fence-driven slot retirement, and CTest suite
 - [x] **M2**: `libavformat` onboarding adapter (`uzcv_open_url`), Unity 6 C# UPM runtime, `CustomSdkAdapter` sample, `UnitySample/` 4-stream scene, and `uzcv_benchmark`
 - [ ] **M3**: Metal zero-copy backend (`VideoToolbox` + `CVMetalTextureCache`)
-- [ ] **M4**: Vulkan backend (CPU-staged NV12 → Vulkan Video / external memory zero-copy)
+- **M4 — Vulkan backend**
+  - [x] Stage 1 — CPU-staged multi-stream NV12/RGBA uploads via `vkCmdCopyBufferToImage`, verified on Windows with an NVIDIA GeForce RTX 3080.
+  - [ ] Stage 2 — `Vulkan Video` / `DMA-BUF` / `AHardwareBuffer` zero-copy.
 
 ---
 

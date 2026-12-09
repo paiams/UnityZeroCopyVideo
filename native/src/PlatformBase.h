@@ -50,7 +50,9 @@
 	#define SUPPORT_D3D12 1 // Primary Direct3D 12 support
 	#define SUPPORT_OPENGL_UNIFIED 0
 	#define SUPPORT_OPENGL_CORE 0
-	#define SUPPORT_VULKAN 0 // Requires Vulkan SDK to be installed
+	#ifndef SUPPORT_VULKAN
+		#define SUPPORT_VULKAN 0
+	#endif
 #elif UNITY_IOS || UNITY_TVOS || UNITY_ANDROID || UNITY_WEBGL
 	#ifndef SUPPORT_OPENGL_ES
 		#define SUPPORT_OPENGL_ES 1

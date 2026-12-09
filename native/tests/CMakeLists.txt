@@ -14,8 +14,18 @@ target_compile_definitions(uzcv_benchmark PRIVATE NOMINMAX)
 target_include_directories(uzcv_benchmark PRIVATE ../src "${D3DX12_INCLUDE_DIR}")
 target_link_libraries(uzcv_benchmark PRIVATE UnityZeroCopyVideo d3d12 dxgi)
 
+set(native_tests uzcv_c_abi_test uzcv_smoke_test)
+if(UZCV_VULKAN_ENABLED)
+    add_executable(uzcv_vulkan_test uzcv_vulkan_test.cpp)
+    target_compile_features(uzcv_vulkan_test PRIVATE cxx_std_17)
+    target_compile_definitions(uzcv_vulkan_test PRIVATE NOMINMAX)
+    target_include_directories(uzcv_vulkan_test PRIVATE ../src "${UZCV_VULKAN_INCLUDE_DIR}")
+    target_link_libraries(uzcv_vulkan_test PRIVATE UnityZeroCopyVideo)
+    list(APPEND native_tests uzcv_vulkan_test)
+endif()
+
 file(GLOB ffmpeg_dlls CONFIGURE_DEPENDS "${UZCV_FFMPEG_BIN_DIR}/*.dll")
-foreach(target IN ITEMS uzcv_c_abi_test uzcv_smoke_test uzcv_benchmark)
+foreach(target IN ITEMS ${native_tests} uzcv_benchmark)
     # Separate directories keep parallel builds from copying to the same DLLs.
     set_target_properties(${target} PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/${target}")
@@ -25,7 +35,7 @@ foreach(target IN ITEMS uzcv_c_abi_test uzcv_smoke_test uzcv_benchmark)
         VERBATIM)
 endforeach()
 
-foreach(test IN ITEMS uzcv_c_abi_test uzcv_smoke_test)
+foreach(test IN LISTS native_tests)
     add_test(NAME ${test} COMMAND ${test})
     set_tests_properties(${test} PROPERTIES TIMEOUT 90)
 endforeach()

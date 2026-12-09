@@ -7,6 +7,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(UZCV_ENABLE_CUDA_D3D12 "Enable CUDA-D3D12 interop" OFF)
+option(UZCV_ENABLE_VULKAN "Enable Vulkan rendering backend (headers only, dynamic loader)" ON)
 option(UZCV_BUILD_TESTS "Build native tests" ON)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8)
@@ -57,6 +58,24 @@ target_include_directories(UnityZeroCopyVideo
     PRIVATE src "${FFMPEG_INCLUDE_DIR}" "${D3DX12_INCLUDE_DIR}"
 )
 target_link_libraries(UnityZeroCopyVideo PRIVATE ${FFMPEG_LIBRARIES} d3d12 dxgi d3d11)
+
+set(UZCV_VULKAN_ENABLED OFF)
+set(UZCV_VULKAN_INCLUDE_DIR "")
+if(UZCV_ENABLE_VULKAN)
+    find_path(VULKAN_INCLUDE_DIR NAMES vulkan/vulkan.h
+        HINTS ENV VULKAN_INCLUDE_DIR "$ENV{VULKAN_SDK}/Include"
+        PATHS "C:/vcpkg/installed/x64-windows/include"
+        DOC "Directory containing vulkan/vulkan.h")
+    if(EXISTS "${VULKAN_INCLUDE_DIR}/vulkan/vulkan.h")
+        set(UZCV_VULKAN_ENABLED ON)
+        set(UZCV_VULKAN_INCLUDE_DIR "${VULKAN_INCLUDE_DIR}")
+        target_sources(UnityZeroCopyVideo PRIVATE src/RenderAPI_Vulkan.cpp)
+        target_include_directories(UnityZeroCopyVideo PRIVATE "${UZCV_VULKAN_INCLUDE_DIR}")
+    else()
+        message(WARNING "Vulkan backend disabled because vulkan/vulkan.h was not found. Set VULKAN_INCLUDE_DIR to enable it.")
+    endif()
+endif()
+target_compile_definitions(UnityZeroCopyVideo PRIVATE SUPPORT_VULKAN=$<BOOL:${UZCV_VULKAN_ENABLED}>)
 
 if(UZCV_ENABLE_CUDA_D3D12)
     set(cuda_toolkit_include)
