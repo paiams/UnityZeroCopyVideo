@@ -1,18 +1,25 @@
-# UnityZeroCopyVideo Architecture & Migration Plan
+# UnityZeroCopyVideo Architecture & Implementation Guide
 
-`UnityZeroCopyVideo`는 **FFmpeg 8.1 하드웨어 폴백 디코딩, Direct3D 12/CUDA 제로카피, NV12 셰이더**를 제공하는 범용 Unity 네이티브 플러그인 및 UPM 패키지입니다.
+`UnityZeroCopyVideo`는 범용 미디어 플레이어가 아닌, 외부 카메라·드론·로봇·커스텀 네트워크 SDK가 전달하는 Raw Annex-B H.264/HEVC 스트림을 Unity GPU 텍스처로 저지연·제로카피 공급하기 위한 **MIT 오픈소스 Unity 6 멀티 스트림 디코더 백엔드(빌딩 블록)**입니다.
 
 ---
 
-## 1. 설계 목표
+## 1. 설계 목표 및 Non-Goals
 
-1. **입력 소스 독립성**: Raw Annex-B H.264/HEVC 패킷 푸시(`uzcv_push_packet`)와 FFmpeg `libavformat` URL/파일 입력(`uzcv_open_url`: RTSP, SRT, UDP, RTMP, MP4 등)을 지원합니다.
-2. **동적 멀티 스트림**: 기존 2스트림 고정(`0/1`) 구조에서 `uzcv_stream_t` 핸들 기반의 `1..N`개 동적 스트림으로 확장합니다.
+### 핵심 설계 목표
+
+1. **1급 Raw Annex-B 패킷 푸시**: 백그라운드 SDK 스레드에서 `uzcv_push_packet` / `ZeroCopyVideoStream.PushPacket(IntPtr, ...)`로 H.264/HEVC 비트스트림을 직접 투입합니다. `uzcv_open_url`(MP4 / RTSP / SRT / UDP / RTMP via `libavformat`)은 카메라 하드웨어 없이 5분 만에 제로카피를 검증하기 위한 **온보딩·검증 어댑터**로 제공합니다.
+2. **동적 멀티 스트림 (`1..N`)**: `uzcv_stream_t` 핸들 기반으로 단일 네이티브 엔진에서 다수 스트림을 독립적으로 생성·관리하며, 바운디드 저지연 큐와 논블로킹 펜스 기반 D3D12 슬롯 회수를 적용합니다.
 3. **크로스 그래픽 API 제로카피**:
-   - **Direct3D 12 (Windows)**: `D3D12VA` 직접 복사 및 `CUDA–D3D12` Interop (`nvcuda.dll` 동적 로드) — 기존 검증 코드 승계
-   - **Metal (macOS / iOS / visionOS)**: `VideoToolbox` (`CVPixelBufferRef`) → `CVMetalTextureCache` → `MTLBlitCommandEncoder`
-   - **Vulkan (Windows / Linux / Android)**: 1단계 CPU 스테이징(`vkCmdCopyBufferToImage`), 2단계 `Vulkan Video` / `DMA-BUF` / `AHardwareBuffer` 제로카피
-4. **UPM 패키지 배포**: `packages/com.paiams.zerocopy-video`를 Git URL 하나로 Unity 6 프로젝트에 설치할 수 있도록 구성합니다.
+   - **Direct3D 12 (Windows — M1/M2 검증 완료)**: `D3D12VA` 직접 복사 및 `CUDA–D3D12 Interop`(`nvcuda.dll` 동적 로드, MIT), 하드웨어 인터롭 불가 시 CPU 스테이징 NV12 자동 폴백
+   - **Metal (macOS / iOS / visionOS — M3 예정)**: `VideoToolbox` (`CVPixelBufferRef`) → `CVMetalTextureCache` → `MTLBlitCommandEncoder`
+   - **Vulkan (Windows / Linux / Android — M4 예정)**: 1단계 CPU 스테이징(`vkCmdCopyBufferToImage`), 2단계 `Vulkan Video` / `DMA-BUF` / `AHardwareBuffer` 제로카피
+4. **커스텀 셰이더 친화적 NV12 노출 및 UPM 배포**: `YTexture`(`R8`) + `UVTexture`(`RG16`) + 색 공간 메타데이터(`BT.709` / `BT.601` / `BT.2020`, `Limited` / `Full`)를 직접 노출해 [`NV12Decode.hlsl`](../packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl), `DualFisheyeSkybox`, URP/HDRP 셰이더와 매끄럽게 결합합니다.
+
+### Non-Goals (명시적 비목표)
+
+- `uzcv_open_url`은 온보딩 및 테스트용 어댑터이며, 범용 미디어 플레이어 기능을 목표로 하지 않습니다.
+- 다음 항목은 의도적으로 범위에서 제외합니다: 오디오 디코딩/믹싱 및 A/V 싱크, 타임라인/탐색 UI, 자막, HLS/DASH ABR, DRM.
 
 ---
 
@@ -20,22 +27,22 @@
 
 ```mermaid
 flowchart TB
-    subgraph Inputs["Input Adapters (Optional / Pluggable)"]
-        A1["RTSP / SRT / UDP / File<br/>(libavformat Built-in)"]
-        A2["Raw Packet Push<br/>(WebSocket, gRPC, Custom UDP)"]
+    subgraph Inputs["Input Paths"]
+        A1["Raw Annex-B Push (Primary)<br/>uzcv_push_packet / PushPacket(IntPtr)<br/>(Camera, Drone, Robot, Custom SDK)"]
+        A2["URL / File Onboarding Adapter<br/>uzcv_open_url (libavformat)<br/>(MP4, RTSP, SRT, UDP, RTMP)"]
     end
 
     subgraph Core["Core Native Engine (uzcv_api.h)"]
         Mgr["StreamManager<br/>(Dynamic uzcv_stream_t Handles)"]
         Dec["StreamDecoder<br/>(FFmpeg 8.1 HW Fallback)"]
         Q["Bounded FrameQueue & Pool"]
-        API["RenderAPI Abstraction<br/>(D3D12 / D3D11 / Metal / Vulkan)"]
+        API["RenderAPI Abstraction<br/>(D3D12 Verified / D3D11 / Metal / Vulkan)"]
     end
 
-    subgraph Unity["Unity UPM Package (com.paiams.zerocopy-video)"]
-        CS["ZeroCopyVideoPlayer / Stream<br/>(P/Invoke + Texture2D R8/RG16)"]
-        HLSL["NV12Decode.hlsl<br/>(BT.709 / 601 / 2020)"]
-        Mat["UnlitNV12.shader / Samples~"]
+    subgraph Unity["Unity 6 UPM Package (com.paiams.zerocopy-video)"]
+        CS["ZeroCopyVideoStream / Player<br/>(P/Invoke + Texture2D R8/RG16)"]
+        HLSL["NV12Decode.hlsl<br/>(BT.709 / 601 / 2020, Limited / Full)"]
+        Mat["Custom Shaders / UnlitNV12 / Samples~"]
     end
 
     A1 --> Mgr
@@ -45,36 +52,58 @@ flowchart TB
 
 ---
 
-## 3. M1 네이티브 구현 현황
+## 3. M1 + M2 구현 현황
 
-- **이관 완료**:
-  - `native/include/uzcv_api.h` — 범용 C ABI (동적 핸들, `uzcv_push_packet`, `uzcv_open_url`, NV12/RGBA 텍스처 바인딩, 통계)
-  - `native/src/UzcvInternal.h`, `StreamManager.cpp`, `UzcvPlugin.cpp` — 스트림 관리, Unity 플러그인 생명 주기 및 렌더 이벤트 연동
-  - `native/src/StreamDecoder.h/.cpp` — FFmpeg 8.1 HW 폴백, D3D12VA 및 CUDA–D3D12 Interop
-  - `native/src/FrameQueue.h`, `PluginLog.h/.cpp`, `PlatformBase.h`
-  - `native/src/RenderAPI.h/.cpp`, `RenderAPI_D3D12.cpp`, `RenderAPI_D3D11.cpp`, `RenderAPI_Vulkan.cpp`, `RenderAPI_Metal.mm`
+- **네이티브 코어 (`native/`)**:
+  - [`native/include/uzcv_api.h`](../native/include/uzcv_api.h) — 버전 관리되는 공용 C ABI (`UZCV_ABI_VERSION 1`, 동적 핸들, `uzcv_push_packet`, `uzcv_open_url`, NV12/RGBA 텍스처 바인딩, 통계)
+  - [`native/src/UzcvInternal.h`](../native/src/UzcvInternal.h), [`StreamManager.cpp`](../native/src/StreamManager.cpp), [`UzcvPlugin.cpp`](../native/src/UzcvPlugin.cpp) — 스트림 관리, Unity 플러그인 생명 주기 및 렌더 이벤트 연동
+  - [`native/src/StreamDecoder.h`](../native/src/StreamDecoder.h) / [`StreamDecoder.cpp`](../native/src/StreamDecoder.cpp) — FFmpeg 8.1 HW 폴백, D3D12VA 및 CUDA–D3D12 Interop
+  - [`native/src/UrlInputWorker.h`](../native/src/UrlInputWorker.h) / [`UrlInputWorker.cpp`](../native/src/UrlInputWorker.cpp) — `libavformat` 기반 비동기 URL/로컬 파일 디먹싱 및 Annex-B 변환 (`uzcv_open_url`)
+  - [`native/src/FrameQueue.h`](../native/src/FrameQueue.h), [`PluginLog.h`](../native/src/PluginLog.h) / [`PluginLog.cpp`](../native/src/PluginLog.cpp), [`PlatformBase.h`](../native/src/PlatformBase.h)
+  - [`native/src/RenderAPI.h`](../native/src/RenderAPI.h) / [`RenderAPI.cpp`](../native/src/RenderAPI.cpp), [`RenderAPI_D3D12.cpp`](../native/src/RenderAPI_D3D12.cpp), [`RenderAPI_D3D11.cpp`](../native/src/RenderAPI_D3D11.cpp), [`RenderAPI_Vulkan.cpp`](../native/src/RenderAPI_Vulkan.cpp), [`RenderAPI_Metal.mm`](../native/src/RenderAPI_Metal.mm)
   - `native/src/Unity/` — 공식 Unity PluginAPI 인터페이스 헤더
-  - `native/CMakeLists.txt`, `native/tests/` — Windows x64 DLL 빌드 및 CTest 기반 C11 ABI·D3D12 통합 테스트
-  - `packages/com.paiams.zerocopy-video/` — UPM `package.json`, `NV12Decode.hlsl`, `UnlitNV12.shader`
+  - [`native/CMakeLists.txt`](../native/CMakeLists.txt), [`native/tests/CMakeLists.txt`](../native/tests/CMakeLists.txt) — Windows x64 DLL 빌드, C11 ABI 테스트([`uzcv_c_abi_test.c`](../native/tests/uzcv_c_abi_test.c)), D3D12 통합 스모크 테스트([`uzcv_smoke_test.cpp`](../native/tests/uzcv_smoke_test.cpp)), 멀티 스트림 벤치마크([`uzcv_benchmark.cpp`](../native/tests/uzcv_benchmark.cpp))
+- **Unity 6 UPM 패키지 (`packages/com.paiams.zerocopy-video/`)**:
+  - [`package.json`](../packages/com.paiams.zerocopy-video/package.json) — Unity `6000.0+` UPM 매니페스트 및 샘플 정의
+  - `Runtime/` — [`UzcvNative.cs`](../packages/com.paiams.zerocopy-video/Runtime/UzcvNative.cs), [`ZeroCopyVideoStream.cs`](../packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoStream.cs), [`ZeroCopyVideoPlayer.cs`](../packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoPlayer.cs)
+  - `Runtime/Shaders/` — [`NV12Decode.hlsl`](../packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl), [`UnlitNV12.shader`](../packages/com.paiams.zerocopy-video/Runtime/Shaders/UnlitNV12.shader)
+  - `Samples~/CustomSdkAdapter/` — [`CustomSdkAdapterExample.cs`](../packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/CustomSdkAdapterExample.cs) 및 [`README.md`](../packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/README.md) (C# 매니지드 콜백 & C++ 네이티브 직접 푸시 가이드)
+- **온보딩 샘플 프로젝트 (`UnitySample/`)**:
+  - [`UnitySample/Assets/Scenes/MultiStreamSample.unity`](../UnitySample/Assets/Scenes/MultiStreamSample.unity) — Raw Annex-B 3스트림 + MP4 `uzcv_open_url` 1스트림 동시 재생 씬
 
 ---
 
 ## 4. 구현 마일스톤
 
-1. **M1 — Core C API 및 CMake 빌드 구현 (Windows D3D12)**
-   - H.264/HEVC Annex-B 패킷 푸시, 단조 증가 핸들, 스트림별 디코딩과 통계, NV12/RGBA 텍스처 바인딩을 지원합니다. URL 입력은 M2에서 구현합니다.
-   - D3D12 업로드는 스트림별 슬롯을 사용하며, 스트림을 제거해도 GPU 작업이 끝날 때까지 관련 리소스를 유지합니다.
-   - CTest는 네이티브 ABI, 다중 스트림, 실제 D3D12 텍스처 읽기, 펜스 완료 이후 리소스 해제, 제로카피를 요청한 AUTO 디코딩을 검증합니다. 사용 가능한 GPU와 드라이버에 따라 CPU 스테이징 경로를 사용할 수 있습니다.
-2. **M2 — `libavformat` URL/파일 입력 (`uzcv_open_url`) + Unity UPM C# Runtime**
-   - `UrlInputWorker`가 RTSP / SRT / UDP / RTMP / HTTP 및 로컬 파일을 비동기로 열고 H.264/HEVC를 Annex-B로 전달합니다. `UZCV_CODEC_AUTO`는 코덱을 확인한 뒤 디코더를 시작하며, 탐색 가능한 로컬 파일은 패킷 타임스탬프에 맞춰 재생합니다.
-   - UPM의 `Runtime/`에는 네이티브 API를 호출하는 `ZeroCopyVideoStream`과 Unity 컴포넌트인 `ZeroCopyVideoPlayer`가 있습니다. Unity 6 샘플 씬에서 로컬 MP4와 RTSP 재생을 검증할 수 있습니다.
-3. **M3 — Metal 백엔드 (`VideoToolbox` + `CVMetalTextureCache`)**
+1. **[완료] M1 — Core C API 및 CMake 빌드 구현 (Windows D3D12)**
+   - H.264/HEVC Annex-B 패킷 푸시, 단조 증가 핸들, 스트림별 디코딩과 통계, NV12/RGBA 텍스처 바인딩을 지원합니다.
+   - D3D12 업로드는 스트림별 슬롯을 사용하며, 스트림을 제거해도 GPU 펜스 완료 시점까지 관련 리소스를 논블로킹으로 유지한 뒤 회수합니다.
+   - CTest는 네이티브 ABI, 다중 스트림, 실제 D3D12 텍스처 읽기, 펜스 완료 이후 리소스 해제, 제로카피를 요청한 AUTO 디코딩을 검증합니다.
+2. **[완료] M2 — `libavformat` 온보딩 어댑터 (`uzcv_open_url`) + Unity 6 UPM C# Runtime + 벤치마크**
+   - `UrlInputWorker`가 MP4 / RTSP / SRT / UDP / RTMP / HTTP를 비동기로 열고 H.264/HEVC를 Annex-B로 전달합니다. `UZCV_CODEC_AUTO`는 코덱을 확인한 뒤 디코더를 시작하며, 탐색 가능한 로컬 파일은 패킷 타임스탬프에 맞춰 재생합니다.
+   - UPM `Runtime/`의 `ZeroCopyVideoStream`·`ZeroCopyVideoPlayer`, `Samples~/CustomSdkAdapter`, `UnitySample/` 4스트림 씬, 그리고 RTX 3080 1080p60 멀티 스트림 벤치마크(`uzcv_benchmark`)를 완료했습니다.
+3. **[예정] M3 — Metal 백엔드 (`VideoToolbox` + `CVMetalTextureCache`)**
    - `RenderAPI_Metal.mm` NV12 제로카피 구현 및 macOS/iOS 빌드
-4. **M4 — Vulkan 백엔드**
+4. **[예정] M4 — Vulkan 백엔드**
    - 1차: `vkCmdCopyBufferToImage` NV12 업로드 (Windows/Linux/Android)
    - 2차: `Vulkan Video` / `DMA-BUF` / `AHardwareBuffer` 제로카피
 
-### M1 빌드 및 테스트
+---
+
+## 5. 실측 성능 요약 (RTX 3080, 1080p60 H.264)
+
+`uzcv_benchmark --frames 180 --fps 60` (i9-12900K 16C/24T + NVIDIA GeForce RTX 3080, Driver `32.0.16.2101`, Windows D3D12 + FFmpeg 8.1 LGPL):
+
+- **8스트림 합산 479.76 FPS (NV12 Zero-Copy ON, `CUDA–D3D12`)**: 드롭 **0.00%**, `OnRenderEvent` 평균 **0.68 ms** (P95 **1.15 ms**), 프로세스 CPU **21.34% core** (**0.89% sys**).
+- **비교 (8스트림)**:
+  - NV12 CPU-Staged: 478.10 FPS, 드롭 0.28%, `OnRenderEvent` 2.48 ms (P95 3.05 ms), CPU 63.99% core (2.67% sys) → 제로카피가 업로드 **3.7× 빠르고** CPU **3.0× 절감**
+  - RGBA CPU-Staged: 406.92 FPS, 드롭 14.93%, `OnRenderEvent` 7.05 ms (P95 9.69 ms), CPU 235.83% core (9.83% sys) → 제로카피가 업로드 **10.4× 빠르고** CPU **11.1× 절감**
+
+1/2/4/8스트림 전체 측정표는 [`README.ko.md`](../README.ko.md) 또는 [`README.md`](../README.md)를 참고하세요.
+
+---
+
+## 6. 빌드, 테스트 및 벤치마크
 
 저장소 루트에서 Visual Studio 2022 x64 빌드를 구성합니다. `FFMPEG_ROOT`에는 FFmpeg 8.1 공유 개발 패키지 경로를, `D3DX12_INCLUDE_DIR`에는 `d3dx12.h`가 있는 디렉터리 경로를 지정합니다.
 
@@ -88,3 +117,11 @@ ctest --test-dir $build -C Release --output-on-failure
 ```
 
 CUDA–D3D12 구성을 검증하려면 별도 빌드 디렉터리에서 `-DUZCV_ENABLE_CUDA_D3D12=ON` 및 `-DCUDA_INCLUDE_DIR=<cuda.h가 있는 경로>`를 지정한 다음 같은 빌드와 테스트 명령을 실행합니다. 테스트 빌드는 플러그인과 FFmpeg DLL을 각 실행 파일 옆에 복사합니다.
+
+벤치마크 실행 예:
+
+```powershell
+& "$build\tests\uzcv_benchmark\Release\uzcv_benchmark.exe" `
+  --h264 path\to\1080p60.h264 --streams 8 --frames 180 --fps 60 `
+  --format nv12 --zero-copy 1 --backend auto
+```
