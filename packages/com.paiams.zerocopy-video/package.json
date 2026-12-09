@@ -21,6 +21,11 @@
       "displayName": "Dual-Fisheye Skybox",
       "description": "Dual-stream 360 fisheye skybox shader using NV12Decode.hlsl.",
       "path": "Samples~/DualFisheyeSkybox"
+    },
+    {
+      "displayName": "Custom SDK Adapter",
+      "description": "Feed external SDK packets into a decoder and bind its NV12 planes to a material.",
+      "path": "Samples~/CustomSdkAdapter"
     }
   ]
 }

@@ -19,6 +19,10 @@ namespace UnityZeroCopyVideo
         private Texture2D mainTexture;
         private Texture2D uvTexture;
 
+        public int Handle => Volatile.Read(ref handle);
+        public Texture2D MainTexture => mainTexture;
+        public Texture2D YTexture => OutputFormat == UzcvOutputFormat.NV12 ? mainTexture : null;
+        public Texture2D UVTexture => uvTexture;
         public UzcvOutputFormat OutputFormat { get; }
 
         public ZeroCopyVideoStream(UzcvStreamConfig config)
@@ -59,6 +63,17 @@ namespace UnityZeroCopyVideo
             if (stream == UzcvNative.InvalidStream)
                 return UzcvResult.InvalidStream;
             if (data == null || length <= 0 || length > data.Length)
+                return UzcvResult.InvalidArgument;
+
+            return UzcvNative.uzcv_push_packet(stream, data, new UIntPtr((uint)length), ptsUs, 0);
+        }
+
+        public UzcvResult PushPacket(IntPtr data, int length, long ptsUs = UzcvNative.PtsUnknown)
+        {
+            int stream = Volatile.Read(ref handle);
+            if (stream == UzcvNative.InvalidStream)
+                return UzcvResult.InvalidStream;
+            if (data == IntPtr.Zero || length <= 0)
                 return UzcvResult.InvalidArgument;
 
             return UzcvNative.uzcv_push_packet(stream, data, new UIntPtr((uint)length), ptsUs, 0);

@@ -102,6 +102,9 @@ namespace UnityZeroCopyVideo
         public static extern UzcvResult uzcv_push_packet(int stream, [In] byte[] data, UIntPtr size, long ptsUs, uint flags);
 
         [DllImport(Library, CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+        public static extern UzcvResult uzcv_push_packet(int stream, IntPtr data, UIntPtr size, long ptsUs, uint flags);
+
+        [DllImport(Library, CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
         public static extern UzcvResult uzcv_open_url(int stream, [MarshalAs(UnmanagedType.LPUTF8Str)] string url);
 
         [DllImport(Library, CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
