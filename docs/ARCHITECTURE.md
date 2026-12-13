@@ -8,13 +8,14 @@
 
 ### 핵심 설계 목표
 
-1. **1급 Raw Annex-B 패킷 푸시**: 백그라운드 SDK 스레드에서 `uzcv_push_packet` / `ZeroCopyVideoStream.PushPacket(IntPtr, ...)`로 H.264/HEVC 비트스트림을 직접 투입합니다. `uzcv_open_url`(MP4 / RTSP / SRT / UDP / RTMP via `libavformat`)은 카메라 하드웨어 없이 5분 만에 제로카피를 검증하기 위한 **온보딩·검증 어댑터**로 제공합니다.
+1. **Raw Annex-B 패킷 푸시**: 백그라운드 SDK 스레드에서 `uzcv_push_packet` / `ZeroCopyVideoStream.PushPacket(IntPtr, ...)`로 H.264/HEVC 접근 단위 하나씩을 보냅니다. 네이티브 코드가 압축 입력을 복사합니다. 제로카피는 디코딩된 픽셀의 CPU 경유를 피한다는 뜻입니다. `uzcv_open_url`은 카메라 없이 파일이나 URL로 시험하기 위한 `libavformat` 어댑터입니다.
 2. **동적 멀티 스트림 (`1..N`)**: `uzcv_stream_t` 핸들 기반으로 단일 네이티브 엔진에서 다수 스트림을 독립적으로 생성·관리하며, 바운디드 저지연 큐와 논블로킹 펜스 기반 D3D12 슬롯 회수를 적용합니다.
-3. **크로스 그래픽 API 제로카피**:
-   - **Direct3D 12 (Windows — M1/M2 검증 완료)**: `D3D12VA` 직접 복사 및 `CUDA–D3D12 Interop`(`nvcuda.dll` 동적 로드, MIT), 하드웨어 인터롭 불가 시 CPU 스테이징 NV12 자동 폴백
+3. **그래픽 API별 전송 경로**:
+   - **Direct3D 12 (Windows)**: CUDA–D3D12 NV12 전송 또는 조건부 `D3D12VA` 직접 출력. [직접 출력 검사](../native/src/StreamDecoder.cpp)에는 `libavcodec 62.28.x`, 디코드 Tier 2 이상, `REFERENCE_ONLY_ALLOCATIONS_REQUIRED` 플래그가 필요합니다. 실행 중 `ActiveBackend`와 `ZeroCopyActive`를 따로 확인합니다.
+   - **Direct3D 11 (Windows)**: 디코더와 무관하게 NV12와 RGBA 모두 CPU 메모리를 거쳐 업로드합니다.
    - **Metal (macOS / iOS — M3 구현)**: `VideoToolbox` (`CVPixelBufferRef`) → `CVMetalTextureCache` → `MTLBlitCommandEncoder`. CPU 스테이징 NV12/RGBA 폴백을 지원합니다.
    - **Vulkan (Windows x64 — M4 2단계 CTest 검증 완료)** — `VK_KHR_external_memory_win32`를 통한 CUDA 외부 메모리 NV12 제로카피와 CPU 스테이징 NV12/RGBA 업로드
-4. **커스텀 셰이더 친화적 NV12 노출 및 UPM 배포**: `YTexture`(`R8`) + `UVTexture`(`RG16`) + 색 공간 메타데이터(`BT.709` / `BT.601` / `BT.2020`, `Limited` / `Full`)를 직접 노출해 [`NV12Decode.hlsl`](../packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl), `DualFisheyeSkybox`, URP/HDRP 셰이더와 매끄럽게 결합합니다.
+4. **NV12 셰이더 입력**: [`UnlitNV12.shader`](../packages/com.paiams.zerocopy-video/Runtime/Shaders/UnlitNV12.shader)는 `YTexture`(`R8`), `UVTexture`(`RG16`)와 색 공간 정보(`BT.709` / `BT.601` / `BT.2020`, `Limited` / `Full`)를 [`NV12Decode.hlsl`](../packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl)에 전달합니다.
 
 ### Non-Goals (명시적 비목표)
 
@@ -29,7 +30,7 @@
 flowchart TB
     subgraph Inputs["Input Paths"]
         A1["Raw Annex-B Push (Primary)<br/>uzcv_push_packet / PushPacket(IntPtr)<br/>(Camera, Drone, Robot, Custom SDK)"]
-        A2["URL / File Onboarding Adapter<br/>uzcv_open_url (libavformat)<br/>(MP4, RTSP, SRT, UDP, RTMP)"]
+        A2["URL / File Onboarding Adapter<br/>uzcv_open_url (libavformat)<br/>(MP4, RTSP, UDP, RTMP)"]
     end
 
     subgraph Core["Core Native Engine (uzcv_api.h)"]
@@ -62,7 +63,7 @@ flowchart TB
   - [`native/src/FrameQueue.h`](../native/src/FrameQueue.h), [`PluginLog.h`](../native/src/PluginLog.h) / [`PluginLog.cpp`](../native/src/PluginLog.cpp), [`PlatformBase.h`](../native/src/PlatformBase.h)
   - [`native/src/RenderAPI.h`](../native/src/RenderAPI.h) / [`RenderAPI.cpp`](../native/src/RenderAPI.cpp), [`RenderAPI_D3D12.cpp`](../native/src/RenderAPI_D3D12.cpp), [`RenderAPI_D3D11.cpp`](../native/src/RenderAPI_D3D11.cpp), [`RenderAPI_Vulkan.cpp`](../native/src/RenderAPI_Vulkan.cpp), [`RenderAPI_Metal.mm`](../native/src/RenderAPI_Metal.mm)
   - `native/src/Unity/` — 공식 Unity PluginAPI 인터페이스 헤더
-  - [`native/CMakeLists.txt`](../native/CMakeLists.txt), [`native/tests/CMakeLists.txt`](../native/tests/CMakeLists.txt) — Windows x64 DLL, macOS 번들 및 iOS 정적 라이브러리 빌드, Windows용 C11 ABI 테스트([`uzcv_c_abi_test.c`](../native/tests/uzcv_c_abi_test.c)), D3D12 통합 스모크 테스트([`uzcv_smoke_test.cpp`](../native/tests/uzcv_smoke_test.cpp)), Vulkan GPU 읽기 테스트([`uzcv_vulkan_test.cpp`](../native/tests/uzcv_vulkan_test.cpp)), 멀티 스트림 벤치마크([`uzcv_benchmark.cpp`](../native/tests/uzcv_benchmark.cpp))
+  - [`native/CMakeLists.txt`](../native/CMakeLists.txt), [`native/tests/CMakeLists.txt`](../native/tests/CMakeLists.txt) — Windows x64 DLL, macOS 번들 및 iOS 정적 라이브러리 빌드, Windows용 C11 ABI 테스트([`uzcv_c_abi_test.c`](../native/tests/uzcv_c_abi_test.c)), D3D11 WARP 및 D3D12 통합 스모크 테스트([`uzcv_smoke_test.cpp`](../native/tests/uzcv_smoke_test.cpp)), Vulkan GPU 읽기 테스트([`uzcv_vulkan_test.cpp`](../native/tests/uzcv_vulkan_test.cpp)), 멀티 스트림 벤치마크([`uzcv_benchmark.cpp`](../native/tests/uzcv_benchmark.cpp))
 - **Unity 6 UPM 패키지 (`packages/com.paiams.zerocopy-video/`)**:
   - [`package.json`](../packages/com.paiams.zerocopy-video/package.json) — Unity `6000.0+` UPM 매니페스트 및 샘플 정의
   - `Runtime/` — [`UzcvNative.cs`](../packages/com.paiams.zerocopy-video/Runtime/UzcvNative.cs), [`ZeroCopyVideoStream.cs`](../packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoStream.cs), [`ZeroCopyVideoPlayer.cs`](../packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoPlayer.cs)
@@ -77,10 +78,10 @@ flowchart TB
 
 1. **[완료] M1 — Core C API 및 CMake 빌드 구현 (Windows D3D12)**
    - H.264/HEVC Annex-B 패킷 푸시, 단조 증가 핸들, 스트림별 디코딩과 통계, NV12/RGBA 텍스처 바인딩을 지원합니다.
-   - D3D12 업로드는 스트림별 슬롯을 사용하며, 스트림을 제거해도 GPU 펜스 완료 시점까지 관련 리소스를 논블로킹으로 유지한 뒤 회수합니다.
-   - CTest는 네이티브 ABI, 다중 스트림, 실제 D3D12 텍스처 읽기, 펜스 완료 이후 리소스 해제, 제로카피를 요청한 AUTO 디코딩을 검증합니다.
+   - D3D12 업로드는 스트림별로 슬롯을 최대 2개까지 할당합니다. GPU 펜스가 완료되면 슬롯과 관련 리소스를 회수합니다. 동일 장치에서 동시에 실행되는 CUDA–D3D12 디코더는 FFmpeg 장치 컨텍스트를 공유합니다. [실시간 검증 안내](REALTIME.ko.md)에 큐 선택, 입력 손상, 재연결과 프레임 지연 측정 방법이 있습니다.
+   - CTest는 네이티브 ABI, D3D11 WARP의 NV12 3채널 동시 업로드·교체·재시작 후 Y/UV 픽셀, 실제 D3D12 텍스처 읽기, 펜스 완료 이후 리소스 해제, 제로카피를 요청한 AUTO 디코딩을 검증합니다. `uzcv_smoke_test --require-gpu`는 H.264 및 HEVC로 D3D11VA·D3D12VA·CUDA를 각각 지정하고 실제 백엔드, 제로카피 플래그, D3D12 Y/UV 픽셀을 확인합니다. D3D11 렌더링과 D3D11VA 디코딩은 별개입니다. FFmpeg 8.1에서는 `d3d11va`와 `d3d11va2` 하드웨어 가속을 모두 켜야 `HW_DEVICE_CTX` 방식으로 두 코덱을 사용할 수 있습니다.
 2. **[완료] M2 — `libavformat` 온보딩 어댑터 (`uzcv_open_url`) + Unity 6 UPM C# Runtime + 벤치마크**
-   - `UrlInputWorker`가 MP4 / RTSP / SRT / UDP / RTMP / HTTP를 비동기로 열고 H.264/HEVC를 Annex-B로 전달합니다. `UZCV_CODEC_AUTO`는 코덱을 확인한 뒤 디코더를 시작하며, 탐색 가능한 로컬 파일은 패킷 타임스탬프에 맞춰 재생합니다.
+   - `UrlInputWorker`가 MP4 / RTSP / UDP / RTMP / HTTP를 비동기로 열고 H.264/HEVC를 Annex-B로 전달합니다. `UZCV_CODEC_AUTO`는 코덱을 확인한 뒤 디코더를 시작하며, 탐색 가능한 로컬 파일은 패킷 타임스탬프에 맞춰 재생합니다.
    - UPM `Runtime/`의 `ZeroCopyVideoStream`·`ZeroCopyVideoPlayer`, `Samples~/CustomSdkAdapter`, `UnitySample/` 4스트림 씬, 그리고 RTX 3080 1080p60 멀티 스트림 벤치마크(`uzcv_benchmark`)를 완료했습니다.
 3. **[구현 완료] M3 — Metal 백엔드 (`VideoToolbox` + `CVMetalTextureCache`)**
    - Apple의 `AUTO` 구성은 VideoToolbox를 먼저 시도하고, 초기화에 실패하면 소프트웨어 디코더를 사용합니다.
@@ -101,6 +102,8 @@ Vulkan 백엔드는 Unity가 제공한 커맨드 버퍼에 텍스처 복사를 �
 
 ## 5. 실측 성능 요약 (RTX 3080, 1080p60 H.264)
 
+아래는 이전 성능 기록입니다. [Windows 후보 검증 결과](WINDOWS-REVIEW.md)에 같은 영상으로 측정한 최신 비교를 정리했습니다.
+
 `uzcv_benchmark --frames 180 --fps 60` (i9-12900K 16C/24T + NVIDIA GeForce RTX 3080, Driver `32.0.16.2101`, Windows D3D12 + FFmpeg 8.1 LGPL):
 
 - **8스트림 합산 479.76 FPS (NV12 Zero-Copy ON, `CUDA–D3D12`)**: 드롭 **0.00%**, `OnRenderEvent` 평균 **0.68 ms** (P95 **1.15 ms**), 프로세스 CPU **21.34% core** (**0.89% sys**).
@@ -114,6 +117,8 @@ Vulkan 백엔드는 Unity가 제공한 커맨드 버퍼에 텍스처 복사를 �
 
 ## 6. 빌드, 테스트 및 벤치마크
 
+Unity 6용 Windows x64 패키지는 [설치 안내](../README.ko.md#빠른-시작)에 따라 [Pack-Windows.ps1](../scripts/Pack-Windows.ps1)로 만듭니다. 이 패키지는 [전용 FFmpeg 빌드](../scripts/Build-FFmpeg.sh)의 동적 라이브러리 4개를 사용합니다. `nv-codec-headers`의 `dynlink_cuda.h`로 CUDA 드라이버 함수 타입을 선언하고 `nvcuda.dll`에서 함수를 조회합니다. 별도의 CUDA Toolkit이나 CUDA Samples 소스가 필요하지 않습니다. [재빌드 안내](WINDOWS.md)와 [배포 점검](WINDOWS-REVIEW.md)을 참고하세요. CUDA–D3D12를 켜고 Vulkan·SRT·HTTPS는 포함하지 않습니다. [고지와 대응 소스](../THIRD_PARTY_NOTICES.md)를 최종 배포물에도 포함하세요. 아래는 패키징과 별개로 네이티브 코드를 시험하는 방법입니다.
+
 저장소 루트에서 Visual Studio 2022 x64 빌드를 구성합니다. `FFMPEG_ROOT`에는 FFmpeg 8.1 공유 개발 패키지 경로를, `D3DX12_INCLUDE_DIR`에는 `d3dx12.h`가 있는 디렉터리 경로를 지정합니다.
 
 ```powershell
@@ -125,9 +130,9 @@ cmake --build $build --config Release
 ctest --test-dir $build -C Release --output-on-failure
 ```
 
-CUDA–D3D12 구성을 검증하려면 별도 빌드 디렉터리에서 `-DUZCV_ENABLE_CUDA_D3D12=ON` 및 `-DCUDA_INCLUDE_DIR=<cuda.h가 있는 경로>`를 지정한 다음 같은 빌드와 테스트 명령을 실행합니다. 테스트 빌드는 플러그인과 FFmpeg DLL을 각 실행 파일 옆에 복사합니다.
+CUDA–D3D12 구성을 검증하려면 별도 빌드 디렉터리에서 `-DUZCV_ENABLE_CUDA_D3D12=ON`을 지정합니다. FFmpeg SDK에 `include/ffnvcodec/dynlink_cuda.h`가 없거나 Toolkit을 사용하려면 `-DCUDA_INCLUDE_DIR=<cuda.h가 있는 경로>`를 지정하세요. 테스트 빌드는 플러그인과 FFmpeg DLL을 각 실행 파일 옆에 복사합니다.
 
-`-DUZCV_ENABLE_VULKAN=ON`으로 Vulkan 백엔드를 활성화합니다. CMake가 Vulkan 헤더를 찾지 못하면 `-DVULKAN_INCLUDE_DIR=<vulkan/vulkan.h가 있는 include 디렉터리>`를 지정합니다. CUDA–Vulkan도 빌드하려면 `-DUZCV_ENABLE_CUDA_VULKAN=ON`과 `-DCUDA_INCLUDE_DIR=<cuda.h가 있는 경로>`를 지정합니다. Vulkan 드라이버가 설치된 Windows에서 다음 명령으로 GPU 테스트를 실행할 수 있습니다.
+`-DUZCV_ENABLE_VULKAN=ON`으로 Vulkan 백엔드를 활성화합니다. CMake가 Vulkan 헤더를 찾지 못하면 `-DVULKAN_INCLUDE_DIR=<vulkan/vulkan.h가 있는 include 디렉터리>`를 지정합니다. CUDA–Vulkan도 빌드하려면 `-DUZCV_ENABLE_CUDA_VULKAN=ON`과 동일한 CUDA 헤더 설정을 사용합니다. Vulkan 드라이버가 설치된 Windows에서 다음 명령으로 GPU 테스트를 실행할 수 있습니다.
 
 ```powershell
 ctest --test-dir $build -C Release --output-on-failure -V -R '^uzcv_vulkan_test$'

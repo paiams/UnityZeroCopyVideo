@@ -20,6 +20,9 @@ namespace UnityZeroCopyVideo
         private Texture2D uvTexture;
 
         public int Handle => Volatile.Read(ref handle);
+        // Elapsed since local packet enqueue for the last submitted picture, or -1 if unavailable.
+        public long LiveFrameAgeUs => UzcvNative.uzcv_get_live_frame_age_us(Handle);
+        public UzcvResult SetLiveFrameAgeLimitMs(int limitMs) => UzcvNative.uzcv_set_live_frame_age_limit_ms(Handle, limitMs);
         public Texture2D MainTexture => mainTexture;
         public Texture2D YTexture => OutputFormat == UzcvOutputFormat.NV12 ? mainTexture : null;
         public Texture2D UVTexture => uvTexture;

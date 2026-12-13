@@ -68,7 +68,8 @@ private:
     void abort_modify_locked(StreamUploadSlot& slot);
 
     IUnityGraphicsD3D12v7* s_d3d12 = nullptr;
-    std::unordered_map<int, std::unique_ptr<StreamUploadSlot>> m_textureUploads;
+    using Uploads = std::array<std::unique_ptr<StreamUploadSlot>, kD3D12UploadSlots>;
+    std::unordered_map<int, Uploads> m_textureUploads;
     std::vector<std::unique_ptr<StreamUploadSlot>> m_retiringUploads;
     ComPtr<ID3D12Fence> m_uploadFence;
     std::mutex m_uploadMutex;
@@ -129,7 +130,8 @@ void RenderAPI_D3D12::release_resources()
         SetSharedD3D12Device(nullptr);
         m_stopUploadRetirement = true;
         for (auto& entry : m_textureUploads)
-            abort_modify_locked(*entry.second);
+            for (auto& slot : entry.second)
+                if (slot) abort_modify_locked(*slot);
     }
     m_uploadChanged.notify_one();
     if (m_uploadRetirement.joinable()) m_uploadRetirement.join();
@@ -176,9 +178,6 @@ static DXGI_FORMAT typeless_fmt_to_typed(DXGI_FORMAT format)
 
 RenderAPI_D3D12::StreamUploadSlot* RenderAPI_D3D12::get_or_create_upload_locked(int index, ID3D12Device* device)
 {
-    const auto it = m_textureUploads.find(index);
-    if (it != m_textureUploads.end()) return it->second.get();
-
     if (!m_uploadFence)
     {
         m_uploadFence = s_d3d12->GetFrameFence();
@@ -194,11 +193,25 @@ RenderAPI_D3D12::StreamUploadSlot* RenderAPI_D3D12::get_or_create_upload_locked(
         }
     }
 
-    auto slot = std::make_unique<StreamUploadSlot>();
-    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&slot->cmdAllocator))) ||
-        !create_command_list_locked(*slot, device))
-        return nullptr;
-    return m_textureUploads.emplace(index, std::move(slot)).first->second.get();
+    // The front slot also identifies the mapping between Begin and EndModifyTexture.
+    auto& uploads = m_textureUploads[index];
+    for (auto& slot : uploads)
+    {
+        if (!slot)
+        {
+            auto next = std::make_unique<StreamUploadSlot>();
+            if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&next->cmdAllocator))) ||
+                !create_command_list_locked(*next, device))
+                return nullptr;
+            slot = std::move(next);
+        }
+        if (slot->isMapped || retire_upload_locked(*slot))
+        {
+            if (&slot != &uploads.front()) slot.swap(uploads.front());
+            break;
+        }
+    }
+    return uploads.front().get();
 }
 
 bool RenderAPI_D3D12::create_command_list_locked(StreamUploadSlot& slot, ID3D12Device* device)
@@ -238,7 +251,12 @@ bool RenderAPI_D3D12::IsStreamUploadPending(int index)
 {
     std::lock_guard<std::mutex> lock(m_uploadMutex);
     const auto it = m_textureUploads.find(index);
-    return it != m_textureUploads.end() && !retire_upload_locked(*it->second);
+    // A blocked Unity queue must not retain another set of GPU resources on every restart.
+    // Existing streams can finish using their bounded slots while new handles wait for the fence.
+    if (it == m_textureUploads.end()) return m_retiringUploads.size() >= 32;
+    for (auto& slot : it->second)
+        if (!slot || retire_upload_locked(*slot)) return false;
+    return true;
 }
 
 void RenderAPI_D3D12::RetireStreamUpload(int index)
@@ -247,13 +265,16 @@ void RenderAPI_D3D12::RetireStreamUpload(int index)
     const auto it = m_textureUploads.find(index);
     if (it == m_textureUploads.end()) return;
 
-    auto& slot = *it->second;
-    abort_modify_locked(slot);
-    if (!retire_upload_locked(slot))
+    for (auto& slot : it->second)
     {
-        m_retiringUploads.push_back(std::move(it->second));
-        m_retirePending = true;
-        m_uploadChanged.notify_one();
+        if (!slot) continue;
+        abort_modify_locked(*slot);
+        if (!retire_upload_locked(*slot))
+        {
+            m_retiringUploads.push_back(std::move(slot));
+            m_retirePending = true;
+            m_uploadChanged.notify_one();
+        }
     }
     m_textureUploads.erase(it);
 }
@@ -268,7 +289,8 @@ UINT64 RenderAPI_D3D12::sweep_uploads_locked()
         return false;
     };
     for (auto& entry : m_textureUploads)
-        sweep(*entry.second);
+        for (auto& slot : entry.second)
+            if (slot) sweep(*slot);
     m_retiringUploads.erase(
         std::remove_if(m_retiringUploads.begin(), m_retiringUploads.end(),
             [&](const auto& slot) { return sweep(*slot); }),
@@ -537,7 +559,7 @@ void RenderAPI_D3D12::AbortModifyTextureForStream(int index, void*, void*)
     if (index < 0) return;
     std::lock_guard<std::mutex> lock(m_uploadMutex);
     const auto it = m_textureUploads.find(index);
-    if (it != m_textureUploads.end()) abort_modify_locked(*it->second);
+    if (it != m_textureUploads.end() && it->second.front()) abort_modify_locked(*it->second.front());
 }
 
 void RenderAPI_D3D12::abort_modify_locked(StreamUploadSlot& slot)
@@ -552,8 +574,8 @@ bool RenderAPI_D3D12::EndModifyTextureForStream(int index, void* handle, int, in
     if (index < 0) return false;
     std::lock_guard<std::mutex> lock(m_uploadMutex);
     const auto it = m_textureUploads.find(index);
-    if (it == m_textureUploads.end() || !it->second->isMapped) return false;
-    auto& slot = *it->second;
+    if (it == m_textureUploads.end() || !it->second.front() || !it->second.front()->isMapped) return false;
+    auto& slot = *it->second.front();
     abort_modify_locked(slot);
     auto* device = get_upload_device_locked();
     auto* resource = static_cast<ID3D12Resource*>(handle);

@@ -2,9 +2,9 @@
 
 # UnityZeroCopyVideo
 
-**외부 카메라·드론·로봇·커스텀 네트워크 SDK를 위한 MIT 오픈소스 Unity 6 제로카피 멀티 스트림 비디오 디코더 백엔드**
+**외부 카메라·드론·로봇·커스텀 네트워크 SDK를 위한 Unity 6 제로카피 멀티 스트림 비디오 디코더 백엔드**
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue?style=flat-square)](#라이선스)
+[![Licenses](https://img.shields.io/badge/Licenses-MIT%20%2B%20third%20party-blue?style=flat-square)](#라이선스)
 [![Unity: 6000.0+](https://img.shields.io/badge/Unity-6000.0%2B-000000?style=flat-square&logo=unity&logoColor=white)](#빠른-시작)
 [![C ABI: v1](https://img.shields.io/badge/C%20ABI-v1-2EA44F?style=flat-square)](native/include/uzcv_api.h)
 [![Backends: D3D12 · Vulkan · Metal](https://img.shields.io/badge/Backends-D3D12%20%C2%B7%20Vulkan%20%C2%B7%20Metal-5C2D91?style=flat-square)](#백엔드-지원-현황)
@@ -21,10 +21,10 @@
 
 `UnityZeroCopyVideo`는 외부 SDK에서 전달되는 Raw Annex-B H.264/HEVC 비트스트림을 최소한의 렌더 스레드·CPU 부하로 Unity GPU 텍스처에 직접 공급하는 경량 Unity 6 네이티브 디코더 백엔드입니다.
 
-- **제로카피 GPU NV12**: 검증된 Unity 6 + Windows Direct3D 12 제로카피(`D3D12VA` 및 `nvcuda.dll` 동적 로드 기반 `CUDA–D3D12 Interop`, CUDA SDK 재배포 불필요)를 제공하며, 하드웨어 인터롭을 사용할 수 없는 환경에서는 CPU 스테이징 NV12로 자동 폴백합니다.
+- **GPU NV12**: 지원 장치에서 CUDA–D3D12 경로는 디코딩한 픽셀을 CPU 메모리로 내려받지 않습니다. `D3D12VA` 직접 출력에는 `libavcodec 62.28.x`와 호환되는 디코더 기능이 필요합니다. 하드웨어 디코딩 중에도 CPU를 거칠 수 있으므로 실행 시 `ZeroCopyActive`를 확인하세요.
 - **1급 `uzcv_push_packet` 입력**: 별도 리먹싱이나 로컬 루프백 서버 없이, 어떤 백그라운드 SDK 스레드에서도 `uzcv_push_packet`(C/C++) 또는 `ZeroCopyVideoStream.PushPacket(IntPtr, ...)`(C#)로 Raw Annex-B H.264/HEVC 패킷을 직접 투입합니다.
 - **동적 `1..N` 멀티 스트림**: 단일 네이티브 엔진 안에서 `uzcv_stream_t` 핸들로 임의 개수의 동시 스트림을 관리하며, 바운디드 저지연 프레임 큐와 논블로킹 펜스 기반 D3D12 슬롯 회수를 제공합니다.
-- **Y/UV 텍스처 및 색 공간 메타데이터 직접 노출**: `YTexture`(`TextureFormat.R8`), `UVTexture`(`TextureFormat.RG16`), 스트림별 색 공간 메타데이터(`BT.709` / `BT.601` / `BT.2020`, `Limited` / `Full` 범위)를 노출해 [`NV12Decode.hlsl`](packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl), `DualFisheyeSkybox`, 커스텀 URP/HDRP 셰이더에 바로 연결할 수 있습니다.
+- **Y/UV 텍스처와 색 공간 정보**: `YTexture`(`R8`), `UVTexture`(`RG16`), 색 공간(`BT.709` / `BT.601` / `BT.2020`)과 범위(`Limited` / `Full`)를 [`NV12Decode.hlsl`](packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl)에 전달합니다. 사용 예는 [`UnlitNV12.shader`](packages/com.paiams.zerocopy-video/Runtime/Shaders/UnlitNV12.shader)를 참고하세요.
 
 ```mermaid
 flowchart LR
@@ -39,12 +39,14 @@ flowchart LR
 
 > [!NOTE]
 > **Non-Goals (명시적 비목표)**: `UnityZeroCopyVideo`는 범용 미디어 플레이어가 아닌 **디코더 백엔드**입니다.
-> - `uzcv_open_url`(`libavformat`: MP4 / RTSP / SRT / UDP / RTMP)은 카메라 하드웨어나 외부 SDK 없이도 5분 만에 제로카피 파이프라인을 검증하기 위한 **온보딩·검증 어댑터**입니다.
+> - `uzcv_open_url`(`libavformat`: MP4 / RTSP / UDP / RTMP)로 카메라 SDK 없이 디코더를 시험할 수 있습니다.
 > - 오디오 디코딩·믹싱, A/V 싱크, 타임라인/탐색(Seek) UI, 자막, HLS/DASH ABR, DRM은 의도적으로 범위에서 제외합니다.
 
 ---
 
 ## 벤치마크
+
+아래 수치는 이전 측정값입니다. 이번 패키지로 조건을 맞춰 비교한 결과는 [Windows 검증 기록](docs/WINDOWS-REVIEW.md)을 참고하세요.
 
 측정 환경: [`native/tests/uzcv_benchmark.cpp`](native/tests/uzcv_benchmark.cpp) (`--frames 180 --fps 60`), **Intel Core i9-12900K (16C/24T) + NVIDIA GeForce RTX 3080 (드라이버 `32.0.16.2101`)**, Windows D3D12 + FFmpeg 8.1 LGPL.
 
@@ -93,11 +95,32 @@ flowchart LR
 
 ## 빠른 시작
 
+### Windows x64 설치
+
+실시간 입력을 운영하려면 [4채널 1080p60 검증과 복구 안내](docs/REALTIME.ko.md)를 참고하세요. 독립 입력 스레드와 Unity Player를 이용해 실제 출력의 프레임 번호, 지연, 드롭, 재연결과 메모리를 검사합니다.
+
+[측정 결과와 한계](docs/REALTIME-RESULTS.ko.md)에 8시간 시험에서 발생한 손실과 지연, 후속 빌드의 오래된 프레임 차단 및 단기 재검증 결과를 정리했습니다.
+
+**설치** — Unity 6의 Package Manager에서 **Install package from tarball…**을 선택하고 `com.paiams.zerocopy-video-win-x64.tgz`를 지정하세요. 설치 후에도 파일은 그 위치에 두세요. Windows x64와 [Visual C++ v14 x64 런타임](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist)이 필요합니다. FFmpeg나 CUDA Toolkit을 따로 설치할 필요는 없습니다.
+
+**지원 범위** — Direct3D 12와 11에서 H.264·HEVC, 로컬 MP4, HTTP, RTSP, RTP, UDP, RTMP를 지원합니다. Windows 패키지에는 SRT·HTTPS·Vulkan이 없습니다. CUDA–D3D12에는 같은 GPU와 호환 NVIDIA 드라이버가 필요합니다. [고정 헤더의 Windows 기준](https://github.com/FFmpeg/nv-codec-headers/tree/c69278340ab1d5559c7d7bf0edf615dc33ddbba7)은 551.76 이상입니다.
+
+**직접 빌드** — [재빌드 및 검증 안내](docs/WINDOWS.md)를 따라 Ubuntu 24.04 x64 또는 WSL의 공백 없는 새 폴더에서 `bash /저장소/경로/scripts/Build-FFmpeg.sh`를 실행하세요. GCC·make·pkgconf·NASM 2.16.01·curl·GnuPG·tar·xz가 필요합니다. 스크립트가 소스와 llvm-mingw를 내려받아 해시와 FFmpeg 서명을 확인합니다. `work/sdk` 전체를 Windows로 복사한 뒤 PowerShell 7.4+, VS 2022 C++ x64, CMake 3.21+와 CTest로 빌드합니다.
+
+```powershell
+./scripts/Pack-Windows.ps1 -FFmpegRoot C:/deps/uzcv-ffmpeg -BuildDir build/Windows-x64 -RequireGpu
+./scripts/Test-WindowsPlayer.ps1 -BuildDir build/Windows-x64
+```
+
+빌드마다 새 디렉터리를 사용하세요. `-RequireGpu`는 H.264와 HEVC 각각의 D3D11VA·D3D12VA 디코딩과 CUDA 제로카피를 실제 픽셀로 검사합니다. GPU 요건을 충족하지 않는 빌드 머신에서는 이 옵션을 뺄 수 있습니다. Player 검증은 Unity 6000.0.81f1과 CUDA가 가능한 PC에서 별도로 실행합니다. [배포 검토 기록](docs/WINDOWS-REVIEW.md)에 파일 구성, 근거, 권리 확인 사항을 정리했습니다.
+
 ### 경로 A — 외부 SDK 연동 (C# / C++ + 커스텀 HLSL 셰이더)
 
-전체 예제는 [`packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/`](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/README.md) ([`CustomSdkAdapterExample.cs`](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/CustomSdkAdapterExample.cs))를 참고하세요.
+[Custom SDK Adapter](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/README.md)는 영상 입력이 없는 연동 템플릿입니다. [`CustomSdkAdapterExample.cs`](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/CustomSdkAdapterExample.cs)에 SDK 콜백을 연결하세요. 스트림을 해제하기 전에 콜백 등록을 취소하고 진행 중인 호출이 끝날 때까지 기다립니다. 다시 열 때마다 새 핸들을 전달하세요.
 
-#### 1. C# 매니지드 SDK 콜백 (`IntPtr` 제로카피 푸시)
+#### 1. C# 매니지드 SDK 콜백 (`IntPtr` 입력)
+
+호출마다 완전한 Annex-B 접근 단위(AU) 하나를 보내고 시작 시에는 파라미터 세트도 포함하세요. 타임스탬프는 마이크로초 단위로 전달하며 모르면 `UzcvNative.PtsUnknown`을 사용합니다. 네이티브 디코더가 반환 전에 압축 입력을 복사합니다. 제로카피는 디코딩된 픽셀에만 해당합니다.
 
 ```csharp
 using System;
@@ -145,13 +168,13 @@ int32_t on_sdk_packet(uzcv_stream_t stream, const uint8_t* data, size_t size, in
 }
 ```
 
-### 경로 B — 5분 `UnitySample/` 멀티 스트림 데모
+### 경로 B — 4채널 데모
 
-1. Windows(Direct3D 12) 환경의 **Unity 6 (`6000.0+`)**에서 [`UnitySample/`](UnitySample/) 프로젝트를 엽니다.
-2. [`UnitySample/Assets/Scenes/MultiStreamSample.unity`](UnitySample/Assets/Scenes/MultiStreamSample.unity) 씬을 엽니다.
-3. **Play**를 누르면 별도 카메라 하드웨어 없이 **4개의 동시 스트림**이 즉시 재생됩니다.
-   - Raw Annex-B 패킷 푸시 스트림 3개 (`H.264 NV12`, `H.264 RGBA`, `HEVC NV12`)
-   - `uzcv_open_url` 온보딩 어댑터 기반 로컬 MP4 스트림 1개
+1. `UnityZeroCopyVideo-Windows-test.zip`을 새 폴더에 풀고 `.tgz`와 `UnitySample/`을 나란히 둡니다. 압축을 푼 프로젝트에는 로컬 패키지와 Unity 내장 모듈만 연결돼 있습니다.
+2. Windows용 Unity 6에서 [`MultiStreamSample.unity`](UnitySample/Assets/Scenes/MultiStreamSample.unity)를 열고 **Play**를 누릅니다. Annex-B 패킷 3채널(H.264 NV12, HEVC NV12, H.264 RGBA)과 로컬 MP4 1채널(NV12)이 시작됩니다.
+3. 네 채널 모두 `Rendered`가 0보다 큰지 확인하세요. `SampleController`의 컨트롤러 컴포넌트 메뉴에서 **Restart All Streams**를 선택하고 다시 확인합니다. `Rendered`는 제출 성공 횟수이지 화면 표시 횟수가 아닙니다. RGBA와 Direct3D 11의 모든 채널은 `Zero-copy off`가 정상입니다.
+
+Unity 6000.0.81f1 Windows Player와 RTX 3080에서 Direct3D 11·12 모두 시작과 두 번의 재시작 후 네 화면의 색상과 움직임을 카메라 렌더 결과로 확인했습니다. Direct3D 12에서는 NV12 세 채널이 CUDA 제로카피로 동작했습니다.
 
 ---
 
@@ -159,7 +182,8 @@ int32_t on_sdk_packet(uzcv_stream_t stream, const uint8_t* data, size_t size, in
 
 | 그래픽 백엔드 | 플랫폼 | 제로카피 경로 | 폴백 | 검증 현황 |
 | :--- | :--- | :--- | :--- | :--- |
-| **Direct3D 12** | Windows x64 | `D3D12VA` 및 `CUDA–D3D12` | CPU 스테이징 NV12 / RGBA | ✅ **검증 완료** (RTX 3080 Unity 6 및 네이티브 CTest) |
+| **Direct3D 12** | Windows x64 | CUDA–D3D12 또는 조건부 D3D12VA | CPU 스테이징 NV12 / RGBA | RTX 3080에서 CUDA–D3D12 검증 |
+| **Direct3D 11** | Windows x64 | 없음 | CPU 스테이징 NV12 / RGBA | 네이티브 WARP로 NV12 픽셀 확인(채널 교체·재시작 포함) |
 | **Vulkan** | Windows x64 | CUDA 외부 메모리 (`VK_KHR_external_memory_win32`) | CPU 스테이징 NV12 / RGBA | 🟡 **CTest 검증 완료** (RTX 3080) · Unity Vulkan Player 검증 예정 (Unity 논리 디바이스의 `VK_KHR_external_memory_win32` 활성화 필요) |
 | **Metal** | macOS 및 iOS | `VideoToolbox` + `CVMetalTextureCache` (NV12) | CPU 스테이징 NV12 / RGBA | 🟠 **구현 완료 — 하드웨어 미검증** (Windows x64 회귀 통과; Apple 환경 빌드 및 GPU 동작 검증 예정) |
 | **Vulkan** | Linux / Android | `DMA-BUF` (`VK_KHR_external_memory_fd`) / `AHardwareBuffer` (`VK_ANDROID_external_memory_android_hardware_buffer`) | CPU 스테이징 NV12 / RGBA | 🗓️ **예정** (동일한 외부 슬롯 인터페이스 확장) |
@@ -175,7 +199,7 @@ int32_t on_sdk_packet(uzcv_stream_t stream, const uint8_t* data, size_t size, in
 
 ## 빌드 및 테스트
 
-아래 모든 명령은 저장소 루트에서 실행하며 FFmpeg 8.1 개발 패키지(`FFMPEG_ROOT`)가 필요합니다.
+아래 명령은 Unity 패키지가 아닌 네이티브 바이너리를 빌드합니다. FFmpeg 8.1 개발 패키지(`FFMPEG_ROOT`)를 준비한 뒤 저장소 루트에서 실행하세요. 첫 Windows 예제는 [패키징 스크립트](scripts/Pack-Windows.ps1)와 달리 CUDA–D3D12를 끕니다.
 
 <details>
 <summary>Windows x64 — CMake, D3D12 / CUDA / Vulkan 및 CTest</summary>
@@ -191,8 +215,8 @@ cmake --build $build --config Release
 ctest --test-dir $build -C Release --output-on-failure
 ```
 
-- **CUDA–D3D12**: 별도 빌드 디렉터리에서 `-DUZCV_ENABLE_CUDA_D3D12=ON`과 `-DCUDA_INCLUDE_DIR=<cuda.h가 있는 경로>`를 지정한 뒤 동일한 빌드·테스트 명령을 실행합니다.
-- **Vulkan 및 CUDA–Vulkan**: `-DUZCV_ENABLE_VULKAN=ON`을 지정합니다(CMake가 `vulkan/vulkan.h`를 찾지 못하면 `-DVULKAN_INCLUDE_DIR=<vulkan include 경로>` 추가). CUDA–Vulkan 인터롭을 함께 빌드하려면 `-DUZCV_ENABLE_CUDA_VULKAN=ON`과 `-DCUDA_INCLUDE_DIR=<cuda.h가 있는 경로>`를 지정합니다. Vulkan GPU 테스트는 아래 명령으로 단독 실행할 수 있습니다.
+- **CUDA–D3D12**: 별도 빌드 디렉터리에서 `-DUZCV_ENABLE_CUDA_D3D12=ON`을 지정합니다. `ffnvcodec/dynlink_cuda.h`가 없는 SDK에서는 `-DCUDA_INCLUDE_DIR=<cuda.h가 있는 경로>`를 추가하고 동일한 빌드·테스트 명령을 실행합니다.
+- **Vulkan 및 CUDA–Vulkan**: `-DUZCV_ENABLE_VULKAN=ON`을 지정합니다(CMake가 `vulkan/vulkan.h`를 찾지 못하면 `-DVULKAN_INCLUDE_DIR=<vulkan include 경로>` 추가). CUDA–Vulkan 인터롭을 함께 빌드하려면 `-DUZCV_ENABLE_CUDA_VULKAN=ON`을 켜고 앞서 설명한 헤더 설정을 적용합니다. Vulkan GPU 테스트는 아래 명령으로 단독 실행할 수 있습니다.
 
 ```powershell
 ctest --test-dir $build -C Release --output-on-failure -V -R '^uzcv_vulkan_test$'
@@ -249,14 +273,14 @@ UnityZeroCopyVideo/
 ├── native/
 │   ├── include/uzcv_api.h              # 버전 관리되는 공용 C ABI (UZCV_ABI_VERSION 1)
 │   ├── src/                            # StreamManager, StreamDecoder, UrlInputWorker, FrameQueue, RenderAPI
-│   └── tests/                          # C11 ABI, D3D12 스모크, Vulkan GPU 테스트, uzcv_benchmark
+│   └── tests/                          # C11 ABI, D3D11/12 스모크, Vulkan GPU 테스트, uzcv_benchmark
 ├── packages/
 │   └── com.paiams.zerocopy-video/      # Unity UPM 패키지 (Unity 6000.0+)
 │       ├── package.json
 │       ├── Runtime/                    # UzcvNative, ZeroCopyVideoStream, ZeroCopyVideoPlayer
 │       │   └── Shaders/                # NV12Decode.hlsl, UnlitNV12.shader
 │       └── Samples~/CustomSdkAdapter/  # C# 매니지드 및 C++ 네이티브 SDK 연동 샘플
-└── UnitySample/                        # 바로 실행 가능한 Unity 6 멀티 스트림 샘플 프로젝트
+└── UnitySample/                        # Unity 6 데모(네이티브 런타임 필요)
     └── Assets/Scenes/MultiStreamSample.unity
 ```
 
@@ -266,6 +290,6 @@ UnityZeroCopyVideo/
 
 ## 라이선스
 
-- **프로젝트 소스 코드**: [MIT License](LICENSE)
-- **Unity PluginAPI 헤더** (`native/src/Unity/`): Unity Companion License
-- **FFmpeg 공유 라이브러리**: LGPL (FFmpeg 8.1)
+- 자체 코드: [MIT](LICENSE). Unity 렌더링 샘플의 MIT 고지와 일부 Plugin API 헤더의 Unity Companion License는 [제3자 고지](THIRD_PARTY_NOTICES.md)를 참조하세요. [데모 영상 생성 방법](UnitySample/SAMPLE_MEDIA.md).
+- Windows 패키지: **FFmpeg 8.1.4 (LGPL-3.0-or-later)**. `.tgz`의 `Documentation~/source/`에 정확한 원본 소스와 빌드 스크립트가 있습니다. LGPLv3·GPLv3 전문과 고지는 `Documentation~/`에 있습니다.
+- **Player 배포 시** Unity가 이 폴더를 자동으로 복사하지 않습니다. 최종 배포물에도 고지·라이선스·대응 소스를 제공하고, 호환 DLL 교체와 수정 디버깅을 제한하지 마세요. [FFmpeg 안내](https://ffmpeg.org/legal.html)와 대상 시장의 코덱 특허 조건은 별도로 확인하세요.

@@ -48,6 +48,13 @@ struct StreamEntry
 #endif
     }
 
+    void StopDecoder()
+    {
+        // Finish any submission from this session before resetting the counters or swapping its source.
+        std::lock_guard<std::mutex> lock(renderMutex);
+        decoder.Stop();
+    }
+
     // Retirement can signal the published worker while a source transition is joining it.
     void CancelUrl()
     {
@@ -168,7 +175,8 @@ bool UploadNv12(RenderAPI& api, uzcv_stream_t handle, const TextureBinding& bind
 
 void RenderStream(RenderAPI& api, uzcv_stream_t handle, StreamEntry& entry)
 {
-    std::lock_guard<std::mutex> lock(entry.renderMutex);
+    std::unique_lock<std::mutex> lock(entry.renderMutex, std::try_to_lock);
+    if (!lock) return;
     const auto& binding = entry.binding;
     if (entry.retired || !binding.texture || api.IsStreamUploadPending(handle))
         return;
@@ -176,10 +184,17 @@ void RenderStream(RenderAPI& api, uzcv_stream_t handle, StreamEntry& entry)
     auto& decoder = entry.decoder;
     auto& queue = decoder.GetFrameQueue();
     uint64_t generation = 0;
-    auto frame = queue.TryPopLatest(&generation);
+    auto frame = queue.TryPopReady(generation, [](const DecodedFrameBuffer& candidate) {
+#ifdef _WIN32
+        if (candidate.gpuFrameType == GpuFrameType::D3D12 && candidate.gpuSyncFence)
+            return static_cast<ID3D12Fence*>(candidate.gpuSyncFence)->GetCompletedValue() >= candidate.gpuSyncFenceValue;
+#endif
+        return true;
+    });
     if (!frame)
         return;
-    if (frame->width != binding.width || frame->height != binding.height || frame->format != entry.format)
+    if (frame->width != binding.width || frame->height != binding.height || frame->format != entry.format ||
+        decoder.Expired(frame->receivedUs))
     {
         queue.Drop(std::move(frame));
         return;
@@ -248,7 +263,7 @@ void RenderStream(RenderAPI& api, uzcv_stream_t handle, StreamEntry& entry)
 
     if (submitted)
     {
-        decoder.NotifyFrameRendered(zeroCopy);
+        decoder.NotifyFrameRendered(zeroCopy, frame->receivedUs);
         queue.Recycle(std::move(frame));
     }
     else
@@ -373,18 +388,12 @@ int32_t UZCV_CALL uzcv_open_url(uzcv_stream_t stream, const char* url)
     try
     {
         auto* target = entry.get();
-        auto worker = std::make_shared<UrlInputWorker>(url, static_cast<uzcv_codec_t>(entry->config.codec),
+        auto worker = std::make_shared<UrlInputWorker>(url, static_cast<uzcv_codec_t>(entry->config.codec), target->decoder,
             [target](uzcv_codec_t codec) {
                 std::lock_guard<std::mutex> lock(target->sourceMutex);
                 return target->StartDecoder(codec);
             },
-            [target](const uint8_t* data, size_t size, int64_t ptsUs) {
-                return !target->retired && target->decoder.EnqueuePacket(data, size, ptsUs);
-            },
-            [target] {
-                if (!target->retired)
-                    target->decoder.Flush();
-            });
+            [target] { target->StopDecoder(); });
 
         std::lock_guard<std::mutex> transition(entry->sourceTransitionMutex);
         if (entry->retired)
@@ -396,7 +405,7 @@ int32_t UZCV_CALL uzcv_open_url(uzcv_stream_t stream, const char* url)
         }
         if (entry->retired)
             return UZCV_E_INVALID_STREAM;
-        entry->decoder.Stop();
+        entry->StopDecoder();
         if (worker->Start())
             return UZCV_OK;
 
@@ -419,7 +428,7 @@ void UZCV_CALL uzcv_close_url(uzcv_stream_t stream)
     std::lock_guard<std::mutex> lock(entry->sourceTransitionMutex);
     if (entry->retired || !entry->JoinUrl() || entry->retired)
         return;
-    entry->decoder.Stop();
+    entry->StopDecoder();
     entry->RestoreRawInput();
 }
 
@@ -448,6 +457,21 @@ int32_t UZCV_CALL uzcv_get_stats(uzcv_stream_t stream, uzcv_stream_stats_t* out_
     if (!entry)
         return UZCV_E_INVALID_STREAM;
     entry->decoder.GetStats(*out_stats);
+    return UZCV_OK;
+}
+
+int64_t UZCV_CALL uzcv_get_live_frame_age_us(uzcv_stream_t stream)
+{
+    auto entry = FindStream(stream);
+    return entry ? entry->decoder.LiveFrameAgeUs() : -1;
+}
+
+int32_t UZCV_CALL uzcv_set_live_frame_age_limit_ms(uzcv_stream_t stream, int32_t limit_ms)
+{
+    if (limit_ms < 0) return UZCV_E_INVALID_ARGUMENT;
+    auto entry = FindStream(stream);
+    if (!entry) return UZCV_E_INVALID_STREAM;
+    entry->decoder.SetLiveFrameAgeLimitMs(limit_ms);
     return UZCV_OK;
 }
 

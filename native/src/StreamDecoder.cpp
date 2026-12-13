@@ -22,7 +22,16 @@
 #endif
 
 #if defined(UZCV_CUDA_D3D12) || defined(UZCV_CUDA_VULKAN)
+#ifdef UZCV_FFNV_HEADERS
+#include <ffnvcodec/dynlink_cuda.h>
+// Driver API constants omitted by nv-codec-headers 12.2.72.0.
+constexpr unsigned kCudaMemoryDedicated = 0x1;
+constexpr auto kCudaInvalidValue = static_cast<CUresult>(1);
+#else
 #include <cuda.h>
+constexpr unsigned kCudaMemoryDedicated = CUDA_EXTERNAL_MEMORY_DEDICATED;
+constexpr auto kCudaInvalidValue = CUDA_ERROR_INVALID_VALUE;
+#endif
 #endif
 #ifdef UZCV_CUDA_D3D12
 #include <wrl/client.h>
@@ -42,6 +51,12 @@ extern "C"
 
 namespace
 {
+int64_t NowUs()
+{
+    using namespace std::chrono;
+    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
 #if defined(__APPLE__)
 struct MetalVideoToolboxFrame
 {
@@ -175,10 +190,16 @@ bool CopyNV12(const AVFrame& source, bool planar, DecodedFrameBuffer& output)
     return true;
 }
 
-bool ContainsParameterSetNal(const uint8_t* data, size_t size, bool isHevc)
+struct AccessUnitInfo
 {
-    if (!data || size < 4)
-        return false;
+    bool vps = false, sps = false, pps = false, key = false, picture = false;
+    size_t pictureOffset = 0;
+    bool HasParameterSet() const { return vps || sps || pps; }
+};
+
+AccessUnitInfo InspectAccessUnit(const uint8_t* data, size_t size, bool isHevc)
+{
+    AccessUnitInfo info;
     for (size_t i = 0; i + 3 < size;)
     {
         size_t prefix = 0;
@@ -198,22 +219,29 @@ bool ContainsParameterSetNal(const uint8_t* data, size_t size, bool isHevc)
         if (nalPos < size)
         {
             const uint8_t header = data[nalPos];
+            const bool hadPicture = info.picture;
             if (isHevc)
             {
                 const int nalType = (header >> 1) & 0x3F;
-                if (nalType == 32 || nalType == 33 || nalType == 34) // VPS / SPS / PPS
-                    return true;
+                info.vps |= nalType == 32;
+                info.sps |= nalType == 33;
+                info.pps |= nalType == 34;
+                info.key |= nalType >= 16 && nalType <= 21; // BLA, IDR or CRA
+                info.picture |= nalType <= 31;
             }
             else
             {
                 const int nalType = header & 0x1F;
-                if (nalType == 7 || nalType == 8) // SPS / PPS
-                    return true;
+                info.sps |= nalType == 7;
+                info.pps |= nalType == 8;
+                info.key |= nalType == 5;
+                info.picture |= nalType >= 1 && nalType <= 5;
             }
+            if (!hadPicture && info.picture) info.pictureOffset = i;
         }
         i = nalPos + 1;
     }
-    return false;
+    return info;
 }
 }
 
@@ -221,32 +249,32 @@ bool ContainsParameterSetNal(const uint8_t* data, size_t size, bool isHevc)
 namespace
 {
 #define CUDA_INTEROP_FUNCTIONS(X) \
-    X(cuCtxPushCurrent, "cuCtxPushCurrent_v2") \
-    X(cuCtxPopCurrent, "cuCtxPopCurrent_v2") \
-    X(cuCtxGetDevice, "cuCtxGetDevice") \
-    X(cuDeviceGetLuid, "cuDeviceGetLuid") \
-    X(cuImportExternalMemory, "cuImportExternalMemory") \
-    X(cuDestroyExternalMemory, "cuDestroyExternalMemory") \
-    X(cuMemcpy2DAsync, "cuMemcpy2DAsync_v2") \
-    X(cuStreamSynchronize, "cuStreamSynchronize")
+    X(cuCtxPushCurrent, cuCtxPushCurrent_v2) \
+    X(cuCtxPopCurrent, cuCtxPopCurrent_v2) \
+    X(cuCtxGetDevice, cuCtxGetDevice) \
+    X(cuDeviceGetLuid, cuDeviceGetLuid) \
+    X(cuImportExternalMemory, cuImportExternalMemory) \
+    X(cuDestroyExternalMemory, cuDestroyExternalMemory) \
+    X(cuMemcpy2DAsync, cuMemcpy2DAsync_v2) \
+    X(cuStreamSynchronize, cuStreamSynchronize)
 
 #ifdef UZCV_CUDA_D3D12
 #define CUDA_D3D12_FUNCTIONS(X) \
-    X(cuExternalMemoryGetMappedMipmappedArray, "cuExternalMemoryGetMappedMipmappedArray") \
-    X(cuMipmappedArrayGetLevel, "cuMipmappedArrayGetLevel") \
-    X(cuMipmappedArrayDestroy, "cuMipmappedArrayDestroy") \
-    X(cuImportExternalSemaphore, "cuImportExternalSemaphore") \
-    X(cuSignalExternalSemaphoresAsync, "cuSignalExternalSemaphoresAsync") \
-    X(cuDestroyExternalSemaphore, "cuDestroyExternalSemaphore")
+    X(cuExternalMemoryGetMappedMipmappedArray, cuExternalMemoryGetMappedMipmappedArray) \
+    X(cuMipmappedArrayGetLevel, cuMipmappedArrayGetLevel) \
+    X(cuMipmappedArrayDestroy, cuMipmappedArrayDestroy) \
+    X(cuImportExternalSemaphore, cuImportExternalSemaphore) \
+    X(cuSignalExternalSemaphoresAsync, cuSignalExternalSemaphoresAsync) \
+    X(cuDestroyExternalSemaphore, cuDestroyExternalSemaphore)
 #endif
 #ifdef UZCV_CUDA_VULKAN
 #define CUDA_VULKAN_FUNCTIONS(X) \
-    X(cuInit, "cuInit") \
-    X(cuDeviceGetCount, "cuDeviceGetCount") \
-    X(cuDeviceGet, "cuDeviceGet") \
-    X(cuExternalMemoryGetMappedBuffer, "cuExternalMemoryGetMappedBuffer") \
-    X(cuMemFree, "cuMemFree_v2") \
-    X(cuMemcpyDtoDAsync, "cuMemcpyDtoDAsync_v2")
+    X(cuInit, cuInit) \
+    X(cuDeviceGetCount, cuDeviceGetCount) \
+    X(cuDeviceGet, cuDeviceGet) \
+    X(cuExternalMemoryGetMappedBuffer, cuExternalMemoryGetMappedBuffer) \
+    X(cuMemFree, cuMemFree_v2) \
+    X(cuMemcpyDtoDAsync, cuMemcpyDtoDAsync_v2)
 #endif
 
 struct CudaDevice
@@ -255,14 +283,18 @@ struct CudaDevice
     AVBufferRef* device = nullptr;
     AVCUDADeviceContext* hw = nullptr;
     UINT nodeMask = 0;
+#ifdef UZCV_FFNV_HEADERS
+#define CUDA_DECLARE(fn, symbol) t##symbol* fn = nullptr;
+#else
 #define CUDA_DECLARE(fn, symbol) decltype(&::fn) fn = nullptr;
+#endif
     CUDA_INTEROP_FUNCTIONS(CUDA_DECLARE)
 #ifdef UZCV_CUDA_D3D12
     CUDA_D3D12_FUNCTIONS(CUDA_DECLARE)
 #endif
 #ifdef UZCV_CUDA_VULKAN
     CUDA_VULKAN_FUNCTIONS(CUDA_DECLARE)
-    decltype(&::cuDeviceGetUuid) cuDeviceGetUuid = nullptr;
+    CUDA_DECLARE(cuDeviceGetUuid, cuDeviceGetUuid)
 #endif
 #undef CUDA_DECLARE
 
@@ -277,7 +309,7 @@ struct CudaDevice
         driver = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (!driver) return false;
 #define CUDA_LOAD(fn, symbol) \
-        fn = reinterpret_cast<decltype(fn)>(GetProcAddress(driver, symbol)); \
+        fn = reinterpret_cast<decltype(fn)>(GetProcAddress(driver, #symbol)); \
         if (!fn) return false;
         CUDA_INTEROP_FUNCTIONS(CUDA_LOAD)
 #undef CUDA_LOAD
@@ -297,7 +329,7 @@ struct CudaDevice
     {
         if (!LoadDriver()) return false;
 #define CUDA_LOAD(fn, symbol) \
-        fn = reinterpret_cast<decltype(fn)>(GetProcAddress(driver, symbol)); \
+        fn = reinterpret_cast<decltype(fn)>(GetProcAddress(driver, #symbol)); \
         if (!fn) return false;
         CUDA_D3D12_FUNCTIONS(CUDA_LOAD)
 #undef CUDA_LOAD
@@ -310,7 +342,7 @@ struct CudaDevice
     {
         if (!LoadDriver()) return false;
 #define CUDA_LOAD(fn, symbol) \
-        fn = reinterpret_cast<decltype(fn)>(GetProcAddress(driver, symbol)); \
+        fn = reinterpret_cast<decltype(fn)>(GetProcAddress(driver, #symbol)); \
         if (!fn) return false;
         CUDA_VULKAN_FUNCTIONS(CUDA_LOAD)
 #undef CUDA_LOAD
@@ -343,6 +375,34 @@ struct ScopedCudaContext
 namespace
 {
 using Microsoft::WRL::ComPtr;
+
+// Share overlapping decoders on one renderer without changing the application's primary CUDA context.
+std::shared_ptr<AVBufferRef> AcquireCudaDevice(void* device)
+{
+    static std::mutex mutex;
+    static void* renderer = nullptr;
+    static std::weak_ptr<AVBufferRef> cached;
+    std::lock_guard<std::mutex> lock(mutex);
+    if (renderer == device)
+    {
+        if (auto current = cached.lock()) return current;
+    }
+    AVBufferRef* ref = nullptr;
+    if (av_hwdevice_ctx_create(&ref, AV_HWDEVICE_TYPE_CUDA, nullptr, nullptr, 0) < 0)
+        return {};
+    try
+    {
+        auto current = std::shared_ptr<AVBufferRef>(ref, [](AVBufferRef* b) { av_buffer_unref(&b); });
+        renderer = device;
+        cached = current;
+        return current;
+    }
+    catch (const std::bad_alloc&)
+    {
+        return {}; // The shared_ptr constructor ran the deleter on failure.
+    }
+}
+
 struct CudaPlane
 {
     CUexternalMemory memory = nullptr;
@@ -371,7 +431,7 @@ struct CudaPlane
             return false;
         CUDA_EXTERNAL_MEMORY_HANDLE_DESC external{};
         external.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE;
-        external.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
+        external.flags = kCudaMemoryDedicated;
         external.size = size;
         external.handle.win32.handle = handle;
         const auto result = cuda.cuImportExternalMemory(&memory, &external);
@@ -471,7 +531,7 @@ class CudaD3D12Transfer
 {
 public:
     explicit CudaD3D12Transfer(size_t maxQueuedFrames)
-        : slots_((std::max)(size_t{4}, maxQueuedFrames + 2))
+        : slots_(maxQueuedFrames + kD3D12UploadSlots + 1)
     {
     }
 
@@ -547,7 +607,7 @@ struct CudaVulkanMapping
     {
         CUDA_EXTERNAL_MEMORY_HANDLE_DESC external{};
         external.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_WIN32;
-        external.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
+        external.flags = kCudaMemoryDedicated;
         external.size = slot.allocationSize;
         external.handle.win32.handle = slot.exportHandle;
         const auto imported = cuda->cuImportExternalMemory(&memory, &external);
@@ -572,7 +632,7 @@ struct CudaVulkanMapping
         copy.Height = rows;
         const auto stream = cuda->hw->stream;
         const auto result = cuda->cuMemcpy2DAsync(&copy, stream);
-        if (result != CUDA_ERROR_INVALID_VALUE)
+        if (result != kCudaInvalidValue)
             return result == CUDA_SUCCESS;
 
         // CUDA can reject a packed pitch on pointers that did not come from cuMemAllocPitch.
@@ -676,7 +736,7 @@ StreamDecoder::~StreamDecoder()
 bool StreamDecoder::Start(const uzcv_stream_config_t& config, void* sharedD3D12Device,
     std::shared_ptr<VulkanExternalMemoryCapability> vulkanCapability)
 {
-    std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
+    std::lock_guard<std::shared_mutex> lifecycle(lifecycleMutex_);
     if (worker_.joinable() ||
         (config.codec != UZCV_CODEC_H264 && config.codec != UZCV_CODEC_HEVC) ||
         config.preferred_backend < UZCV_BACKEND_AUTO || config.preferred_backend > UZCV_BACKEND_SOFTWARE ||
@@ -725,9 +785,6 @@ bool StreamDecoder::Start(const uzcv_stream_config_t& config, void* sharedD3D12D
     {
         frames_.SetCapacity(config.max_queued_frames == 0
             ? defaultMaxQueuedFrames_ : static_cast<size_t>(config.max_queued_frames));
-        producedAtStart_ = frames_.GetProducedCount();
-        droppedAtStart_ = frames_.GetDroppedCount();
-        packetsReceived_ = packetsDropped_ = framesDecoded_ = framesRendered_ = 0;
         replay_.reserve(maxReplayPackets);
         if (!codec_ || !OpenNextBackend())
         {
@@ -778,6 +835,7 @@ bool StreamDecoder::OpenBackend(uzcv_backend_t backend)
         return false;
 
     codecCtx_->pkt_timebase = AVRational{1, 1000000};
+    codecCtx_->flags |= AV_CODEC_FLAG_COPY_OPAQUE;
     // Limit CPU contention across streams.
     codecCtx_->thread_count = backend == UZCV_BACKEND_SOFTWARE ? 2 : 1;
     if (backend != UZCV_BACKEND_SOFTWARE)
@@ -846,6 +904,14 @@ bool StreamDecoder::OpenBackend(uzcv_backend_t backend)
             }
         }
 #endif
+#ifdef UZCV_CUDA_D3D12
+        if (backend == UZCV_BACKEND_CUDA && sharedD3D12Device_ && !hwDeviceCtx_)
+        {
+            cudaDevice_ = AcquireCudaDevice(sharedD3D12Device_);
+            if (!cudaDevice_ || !(hwDeviceCtx_ = av_buffer_ref(cudaDevice_.get())))
+                return false;
+        }
+#endif
         if (!hwDeviceCtx_ && av_hwdevice_ctx_create(&hwDeviceCtx_, device, nullptr, nullptr, 0) < 0)
             return false;
         codecCtx_->hw_device_ctx = av_buffer_ref(hwDeviceCtx_);
@@ -897,7 +963,16 @@ AVPixelFormat StreamDecoder::SelectFormat(AVCodecContext* context, const AVPixel
     return AV_PIX_FMT_NONE;
 }
 
-bool StreamDecoder::EnqueuePacket(const uint8_t* data, size_t size, int64_t ptsUs)
+void StreamDecoder::DropCorruptPacket()
+{
+    std::lock_guard<std::mutex> lock(workMutex_);
+    if (!running_) return;
+    ++packetsReceived_;
+    ++packetsDropped_;
+    waitingForKey_ = true;
+}
+
+bool StreamDecoder::EnqueuePacket(const uint8_t* data, size_t size, int64_t ptsUs, bool live)
 {
     if (!data || size == 0 || size > (std::numeric_limits<int>::max)() - AV_INPUT_BUFFER_PADDING_SIZE)
         return false;
@@ -908,6 +983,38 @@ bool StreamDecoder::EnqueuePacket(const uint8_t* data, size_t size, int64_t ptsU
         if (!running_)
             return false;
         ++packetsReceived_;
+        bool discontinuity = false;
+        constexpr size_t catchUpPackets = 8;
+        if (live && flushCompleted_ == flushRequested_ && (waitingForKey_ || work_.size() >= catchUpPackets))
+        {
+            const bool hevc = codec_->id == AV_CODEC_ID_HEVC;
+            const auto info = InspectAccessUnit(data, size, hevc);
+            const bool headersOnly = info.HasParameterSet() && !info.picture;
+            if (info.key || (headersOnly && work_.size() >= maxPackets))
+            {
+                const auto before = work_.size();
+                if (info.key && info.sps && info.pps && (!hevc || info.vps))
+                    work_.clear();
+                else
+                {
+                    // SDP and raw SDKs can send headers separately from the recovery picture.
+                    work_.erase(std::remove_if(work_.begin(), work_.end(), [&](const Work& item) {
+                        const auto& packet = *item.packet;
+                        return !InspectAccessUnit(packet.data, packet.size, hevc).HasParameterSet();
+                    }), work_.end());
+                    if (work_.size() >= maxPackets) work_.pop_front();
+                }
+                packetsDropped_ += before - work_.size();
+                discontinuity = info.key;
+                waitingForKey_ = !info.key;
+            }
+            else if (!headersOnly && (work_.size() >= maxPackets || waitingForKey_))
+            {
+                waitingForKey_ = true;
+                ++packetsDropped_;
+                return true;
+            }
+        }
         auto packet = std::shared_ptr<AVPacket>(av_packet_alloc(), [](AVPacket* ptr) { av_packet_free(&ptr); });
         if (!packet || av_new_packet(packet.get(), static_cast<int>(size)) < 0)
         {
@@ -916,7 +1023,19 @@ bool StreamDecoder::EnqueuePacket(const uint8_t* data, size_t size, int64_t ptsU
         }
         std::memcpy(packet->data, data, size);
         packet->pts = (ptsUs == UZCV_PTS_UNKNOWN) ? AV_NOPTS_VALUE : ptsUs;
-        work_.push_back({std::move(packet), 0});
+        if (live)
+        {
+            // Carry local arrival through decoder reordering without changing the caller's PTS.
+            const auto received = NowUs();
+            packet->opaque_ref = av_buffer_alloc(sizeof(received));
+            if (!packet->opaque_ref)
+            {
+                ++packetsDropped_;
+                return false;
+            }
+            std::memcpy(packet->opaque_ref->data, &received, sizeof(received));
+        }
+        work_.push_back({std::move(packet), 0, discontinuity, live});
         const bool flushQueued = flushCompleted_ != flushRequested_ &&
             std::any_of(work_.begin(), work_.end(), [](const Work& item) { return item.flushId != 0; });
         if (work_.size() > maxPackets + (flushQueued ? 1 : 0))
@@ -957,6 +1076,7 @@ bool StreamDecoder::Flush(int timeoutMs)
 
 void StreamDecoder::Run()
 {
+    bool joining = true;
     for (;;)
     {
         Work item;
@@ -968,16 +1088,40 @@ void StreamDecoder::Run()
             item = std::move(work_.front());
             work_.pop_front();
         }
+        const bool isHevc = codec_ && codec_->id == AV_CODEC_ID_HEVC;
+        if (joining && item.live && item.packet)
+        {
+            // A mid-GOP join has no reference pictures. Sending a P slice first can
+            // make NVDEC report a hardware failure and pin AUTO to software.
+            const auto info = InspectAccessUnit(item.packet->data, item.packet->size, isHevc);
+            if (info.key) joining = false;
+            else if (info.picture)
+            {
+                ++packetsDropped_;
+                // RTSP may supply its only parameter sets before this very slice.
+                if (!info.HasParameterSet() || !info.pictureOffset) continue;
+                av_shrink_packet(item.packet.get(), static_cast<int>(info.pictureOffset));
+            }
+        }
+        if (item.discontinuity)
+        {
+            if (codecCtx_) avcodec_flush_buffers(codecCtx_);
+            // A startup fallback may still need the SPS/PPS delivered before a bare IDR.
+            replay_.erase(std::remove_if(replay_.begin(), replay_.end(), [&](const auto& packet) {
+                auto info = InspectAccessUnit(packet->data, packet->size, isHevc);
+                return info.picture || !info.HasParameterSet();
+            }), replay_.end());
+            frames_.DiscardPending();
+        }
         const bool cachedForReplay = item.packet && frames_.GetProducedCount() == producedAtStart_ &&
             backendCursor_ < backendCount_ && replay_.size() < maxReplayPackets;
         if (cachedForReplay)
             replay_.push_back(item.packet);
 
         const DecodeOutcome outcome = Process(item.packet.get());
-        const bool isHevc = codec_ && codec_->id == AV_CODEC_ID_HEVC;
         if (outcome == DecodeOutcome::BitstreamError && cachedForReplay && !replay_.empty() &&
             replay_.back() == item.packet &&
-            !ContainsParameterSetNal(item.packet->data, static_cast<size_t>(item.packet->size), isHevc))
+            !InspectAccessUnit(item.packet->data, static_cast<size_t>(item.packet->size), isHevc).HasParameterSet())
             replay_.pop_back();
         if (frames_.GetProducedCount() != producedAtStart_)
             replay_.clear();
@@ -1080,6 +1224,12 @@ int StreamDecoder::ReceiveFrames()
         if (result < 0)
             return result;
         ++framesDecoded_;
+        if ((frame_->flags & AV_FRAME_FLAG_CORRUPT) || frame_->decode_error_flags)
+        {
+            av_frame_unref(frame_);
+            frames_.Drop(nullptr);
+            continue;
+        }
         bool published = false;
         try
         {
@@ -1113,11 +1263,21 @@ bool StreamDecoder::PublishFrame()
     const auto timestamp = frame_->best_effort_timestamp;
     const auto ptsUs = timestamp == AV_NOPTS_VALUE ? UZCV_PTS_UNKNOWN : timestamp;
     const auto frameIndex = frames_.GetProducedCount() - producedAtStart_ + 1;
+    int64_t receivedUs = 0;
+    if (frame_->opaque_ref && frame_->opaque_ref->size == sizeof(receivedUs))
+        std::memcpy(&receivedUs, frame_->opaque_ref->data, sizeof(receivedUs));
+    // Preserve reference decoding, but skip conversion and interop for late pictures.
+    if (Expired(receivedUs))
+    {
+        frames_.Drop(nullptr);
+        return true;
+    }
 #if defined(_WIN32) || defined(__APPLE__)
     auto publishGpuFrame = [&](std::shared_ptr<DecodedFrameBuffer> output, bool fullRange) {
         output->colorSpace = StreamColorspace(SwsColorspace(frame_->colorspace));
         output->fullRange = fullRange;
         output->ptsUs = ptsUs;
+        output->receivedUs = receivedUs;
         output->frameIndex = frameIndex;
         frames_.PushReady(std::move(output));
         return true;
@@ -1328,6 +1488,7 @@ bool StreamDecoder::PublishFrame()
     output->colorSpace = StreamColorspace(swsColorspace);
     output->fullRange = fullRange;
     output->ptsUs = ptsUs;
+    output->receivedUs = receivedUs;
     output->frameIndex = frameIndex;
     frames_.PushReady(std::move(output));
     return true;
@@ -1356,6 +1517,9 @@ void StreamDecoder::FreeResources()
     av_frame_free(&frame_);
     av_frame_free(&swFrame_);
     av_buffer_unref(&hwDeviceCtx_);
+#ifdef UZCV_CUDA_D3D12
+    cudaDevice_.reset();
+#endif
     sws_freeContext(sws_);
     sws_ = nullptr;
     hwPixFmt_ = AV_PIX_FMT_NONE;
@@ -1365,7 +1529,7 @@ void StreamDecoder::FreeResources()
 
 void StreamDecoder::Stop()
 {
-    std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
+    std::lock_guard<std::shared_mutex> lifecycle(lifecycleMutex_);
     StopLocked();
 }
 
@@ -1374,6 +1538,7 @@ void StreamDecoder::StopLocked()
     {
         std::lock_guard<std::mutex> lock(workMutex_);
         running_ = false;
+        waitingForKey_ = false;
         work_.clear();
         flushCompleted_ = flushRequested_;
     }
@@ -1383,6 +1548,10 @@ void StreamDecoder::StopLocked()
     if (codecCtx_)
         avcodec_flush_buffers(codecCtx_);
     frames_.Clear();
+    producedAtStart_ = frames_.GetProducedCount();
+    droppedAtStart_ = frames_.GetDroppedCount();
+    packetsReceived_ = packetsDropped_ = framesDecoded_ = framesRendered_ = 0;
+    renderedInputUs_ = 0;
     FreeResources();
     vulkanCapability_.reset();
 #ifdef _WIN32
@@ -1408,9 +1577,27 @@ void StreamDecoder::DisableVulkanCopy(const char* message)
 #endif
 }
 
+int64_t StreamDecoder::LiveFrameAgeUs() const
+{
+    const int64_t received = renderedInputUs_;
+    return received ? NowUs() - received : -1;
+}
+
+bool StreamDecoder::Expired(int64_t receivedUs) const
+{
+    const int64_t limit = ageLimitUs_;
+    return limit && receivedUs && NowUs() - receivedUs >= limit;
+}
+
 void StreamDecoder::GetStats(uzcv_stream_stats_t& stats) const
 {
-    std::lock_guard<std::mutex> lifecycle(lifecycleMutex_);
+    // Polling a reconnecting channel must not stall Unity's updates for the other channels.
+    std::shared_lock<std::shared_mutex> lifecycle(lifecycleMutex_, std::try_to_lock);
+    if (!lifecycle)
+    {
+        stats = {};
+        return;
+    }
     stats.packets_received = packetsReceived_;
     stats.packets_dropped = packetsDropped_;
     stats.frames_decoded = framesDecoded_;

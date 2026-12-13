@@ -73,19 +73,20 @@ typedef struct uzcv_stream_config_t {
     int32_t  max_queued_frames;  // 0 = default bounded queue (e.g. 3)
 } uzcv_stream_config_t;
 
+// Counters are per decoder session. A source change or reconnect can return a zero snapshot.
 typedef struct uzcv_stream_stats_t {
     uint64_t packets_received;
     uint64_t frames_decoded;
-    uint64_t frames_rendered;
-    uint64_t frames_dropped;
-    uint64_t packets_dropped;
+    uint64_t frames_rendered;   // Texture submissions, not display refreshes.
+    uint64_t frames_dropped;    // Decoded pictures discarded before submission.
+    uint64_t packets_dropped;   // Compressed input discarded before decode.
     int32_t  width;
     int32_t  height;
     int32_t  active_backend;     // uzcv_backend_t
     int32_t  zero_copy_active;   // 1 = active, 0 = CPU-staged
     int32_t  color_space;        // 0=BT.709, 1=BT.601, 2=BT.2020
     int32_t  full_range;         // 0=Limited, 1=Full
-    int32_t  queued_frames;
+    int32_t  queued_frames;     // Ready output only. Excludes compressed input and in-flight GPU work.
 } uzcv_stream_stats_t;
 
 typedef void (UZCV_CALL *uzcv_log_callback_t)(int32_t level, const char* message);
@@ -113,7 +114,8 @@ UZCV_API int32_t UZCV_CALL uzcv_push_packet(
 
 // Validates the stream and non-empty UTF-8 URL or path, replaces the current URL session,
 // and returns UZCV_OK once the asynchronous open is accepted. Probe failures are logged.
-// The source stays selected until closed or replaced, including after EOF.
+// Live RTSP/RTMP/RTP/UDP inputs retry transient failures. Finite local/HTTP inputs drain at EOF.
+// The URL stays selected until closed or replaced, including during retry and after EOF.
 UZCV_API int32_t UZCV_CALL uzcv_open_url(uzcv_stream_t stream, const char* url);
 // Stops the current URL session. Safe to call repeatedly or with an invalid handle.
 UZCV_API void    UZCV_CALL uzcv_close_url(uzcv_stream_t stream);
@@ -134,6 +136,12 @@ UZCV_API int32_t UZCV_CALL uzcv_set_nv12_textures(
 
 // Telemetry & render event
 UZCV_API int32_t UZCV_CALL uzcv_get_stats(uzcv_stream_t stream, uzcv_stream_stats_t* out_stats);
+// Elapsed microseconds from raw/live packet enqueue to now for the last submitted picture.
+// Returns -1 for finite sources, missing timestamps, no submission or an invalid handle.
+UZCV_API int64_t UZCV_CALL uzcv_get_live_frame_age_us(uzcv_stream_t stream);
+// Reject expired raw/live pictures before upload. Zero disables this opt-in limit.
+// The caller must also hide a previously submitted picture when its age exceeds the limit.
+UZCV_API int32_t UZCV_CALL uzcv_set_live_frame_age_limit_ms(uzcv_stream_t stream, int32_t limit_ms);
 UZCV_API void*   UZCV_CALL uzcv_get_render_event_func(void);
 
 #ifdef __cplusplus

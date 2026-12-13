@@ -1,13 +1,16 @@
 #include "uzcv_api.h"
 #include "uzcv_mp4_fixtures.h"
 #include "uzcv_test_fixtures.h"
+#include "FrameQueue.h"
 
+#include <d3d11.h>
 #include <d3d12.h>
 #include <d3dx12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>
 
 #include "Unity/IUnityGraphics.h"
+#include "Unity/IUnityGraphicsD3D11.h"
 #include "Unity/IUnityGraphicsD3D12.h"
 
 #include <array>
@@ -113,6 +116,65 @@ void CheckDecoded(uzcv_stream_t handle, const AccessUnit& unit, uint64_t packetC
     CHECK(stats.width == unit.size && stats.height == unit.size);
     CHECK(stats.color_space >= 0 && stats.color_space <= 2);
     CHECK(stats.full_range == 0);
+}
+
+void TestFrameSelection()
+{
+    BoundedFrameQueue queue;
+    uint64_t completed = 0, generation = 0;
+    auto push = [&](uint64_t id) {
+        auto frame = queue.AcquireGpuFrameBuffer(64, 64, GpuFrameType::D3D12);
+        frame->frameIndex = frame->gpuSyncFenceValue = id;
+        queue.PushReady(frame);
+        return frame;
+    };
+    auto next = [&] {
+        return queue.TryPopReady(generation, [&](const auto& f) { return f.gpuSyncFenceValue <= completed; });
+    };
+    push(1);
+    CHECK(!next());
+    for (completed = 1; completed <= 120; ++completed)
+    {
+        push(completed + 1);
+        const auto ready = next();
+        CHECK(ready && ready->frameIndex == completed && queue.GetQueuedCount() == 1);
+    }
+    auto pending = next();
+    CHECK(pending && pending->frameIndex == 121 && queue.GetDroppedCount() == 0);
+    auto batch = [&](uint64_t start, std::chrono::milliseconds span) {
+        auto first = push(start);
+        auto middle = push(start + 1);
+        auto newest = push(start + 2);
+        // Set the timing explicitly in this single-threaded queue test.
+        middle->readyAt = newest->readyAt;
+        first->readyAt = newest->readyAt - span;
+        completed = start + 2;
+    };
+    batch(122, 5ms);
+    for (uint64_t id = 122; id <= 124; ++id)
+    {
+        auto fresh = next();
+        CHECK(fresh && fresh->frameIndex == id);
+    }
+    CHECK(queue.GetDroppedCount() == 0);
+    batch(125, 15ms);
+    auto current = next();
+    CHECK(current && current->frameIndex == 127 && queue.GetDroppedCount() == 2);
+    queue.DiscardPending();
+    queue.RetryLatest(std::move(current), generation);
+    CHECK(!next() && queue.GetDroppedCount() == 3);
+    push(128)->readyAt -= 50ms;
+    push(129);
+    completed = 129;
+    current = next();
+    CHECK(current && current->frameIndex == 129 && queue.GetDroppedCount() == 4);
+    push(130);
+    push(131)->fullRange = 1;
+    push(132);
+    completed = 132;
+    current = next();
+    CHECK(current && current->frameIndex == 132 && queue.GetDroppedCount() == 6);
+    std::puts("Delayed decode fence, short batch, catch-up and obsolete retry passed");
 }
 
 void TestLifecycle()
@@ -231,6 +293,11 @@ void TestMp4Playback(const TempMp4& h264, const TempMp4& hevc)
 
     hevc.Open(stream.handle);
     CheckMp4Eof(stream.handle, kHevcMp4Size);
+    uzcv_close_url(stream.handle);
+    const auto stopped = Stats(stream.handle);
+    CHECK(stopped.width == 0 && stopped.queued_frames == 0);
+    CHECK(stopped.packets_received == 0 && stopped.frames_decoded == 0 &&
+        stopped.frames_rendered == 0 && stopped.frames_dropped == 0);
     std::puts("H.264 and HEVC MP4 playback, EOF drain, and URL replacement passed");
 }
 
@@ -274,6 +341,8 @@ void TestMp4Cancellation(const TempMp4& h264)
 
 namespace MockUnity
 {
+ComPtr<ID3D11Device> device11;
+ComPtr<ID3D11DeviceContext> context11;
 ComPtr<ID3D12Device> device;
 ComPtr<ID3D12CommandQueue> queue;
 ComPtr<ID3D12Fence> frameFence;
@@ -281,12 +350,15 @@ UINT64 frameFenceValue = 0;
 IUnityGraphicsDeviceEventCallback deviceEvent = nullptr;
 bool configured = false;
 IUnityGraphics graphics{};
+IUnityGraphicsD3D11 d3d11{};
 IUnityGraphicsD3D12v7 d3d12{};
 
 IUnityInterface* UNITY_INTERFACE_API GetInterface(UnityInterfaceGUID guid)
 {
     if (guid == GetUnityInterfaceGUID<IUnityGraphics>())
         return &graphics;
+    if (guid == GetUnityInterfaceGUID<IUnityGraphicsD3D11>())
+        return &d3d11;
     if (guid == GetUnityInterfaceGUID<IUnityGraphicsD3D12v7>())
         return &d3d12;
     return nullptr;
@@ -312,8 +384,24 @@ UINT64 UNITY_INTERFACE_API ExecuteCommandList(ID3D12GraphicsCommandList* list, i
     return SignalFrame();
 }
 
-IUnityInterfaces Initialize()
+IUnityInterfaces Initialize(UnityGfxRenderer renderer)
 {
+    graphics.RegisterDeviceEventCallback = [](IUnityGraphicsDeviceEventCallback callback) { deviceEvent = callback; };
+    graphics.UnregisterDeviceEventCallback = [](IUnityGraphicsDeviceEventCallback callback) {
+        CHECK(deviceEvent == callback);
+        deviceEvent = nullptr;
+    };
+    IUnityInterfaces interfaces{};
+    interfaces.GetInterface = GetInterface;
+    if (renderer == kUnityGfxRendererD3D11)
+    {
+        CHECK_HR(D3D11CreateDevice(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, nullptr, 0,
+            D3D11_SDK_VERSION, &device11, nullptr, &context11));
+        graphics.GetRenderer = [] { return kUnityGfxRendererD3D11; };
+        d3d11.GetDevice = [] { return device11.Get(); };
+        return interfaces;
+    }
+
     ComPtr<IDXGIFactory4> factory;
     CHECK_HR(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
     for (UINT i = 0; ; ++i)
@@ -346,11 +434,6 @@ IUnityInterfaces Initialize()
     CHECK_HR(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&frameFence)));
 
     graphics.GetRenderer = []() -> UnityGfxRenderer { return kUnityGfxRendererD3D12; };
-    graphics.RegisterDeviceEventCallback = [](IUnityGraphicsDeviceEventCallback callback) { deviceEvent = callback; };
-    graphics.UnregisterDeviceEventCallback = [](IUnityGraphicsDeviceEventCallback callback) {
-        CHECK(deviceEvent == callback);
-        deviceEvent = nullptr;
-    };
     d3d12.GetDevice = [] { return device.Get(); };
     d3d12.GetFrameFence = [] { return frameFence.Get(); };
     d3d12.GetNextFrameFenceValue = [] { return frameFenceValue + 1; };
@@ -360,9 +443,39 @@ IUnityInterfaces Initialize()
         CHECK(eventId == UZCV_RENDER_EVENT_UPDATE);
         configured = true;
     };
-    IUnityInterfaces interfaces{};
-    interfaces.GetInterface = GetInterface;
     return interfaces;
+}
+
+ComPtr<ID3D11Texture2D> CreateTexture11(DXGI_FORMAT format, int size)
+{
+    const CD3D11_TEXTURE2D_DESC desc(format, size, size, 1, 1);
+    ComPtr<ID3D11Texture2D> texture;
+    CHECK_HR(device11->CreateTexture2D(&desc, nullptr, &texture));
+    return texture;
+}
+
+template<size_t Channels>
+void CheckPixels(uzcv_stream_t handle, ID3D11Texture2D* texture, const std::array<int, Channels>& expected)
+{
+    D3D11_TEXTURE2D_DESC desc{};
+    texture->GetDesc(&desc);
+    desc.Usage = D3D11_USAGE_STAGING;
+    desc.BindFlags = 0;
+    desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    ComPtr<ID3D11Texture2D> readback;
+    CHECK_HR(device11->CreateTexture2D(&desc, nullptr, &readback));
+    context11->CopyResource(readback.Get(), texture);
+    D3D11_MAPPED_SUBRESOURCE mapped{};
+    CHECK_HR(context11->Map(readback.Get(), 0, D3D11_MAP_READ, 0, &mapped));
+    const auto* bytes = static_cast<const uint8_t*>(mapped.pData);
+    bool matches = true;
+    for (UINT y = 0; y < desc.Height; ++y)
+        for (size_t x = 0; x < desc.Width * Channels; ++x)
+            matches &= bytes[y * mapped.RowPitch + x] == expected[x % Channels];
+    context11->Unmap(readback.Get(), 0);
+    if (!matches)
+        std::fprintf(stderr, "D3D11 stream %d: %s plane mismatch\n", handle, Channels == 1 ? "Y" : "UV");
+    CHECK(matches);
 }
 
 void WaitForGpu()
@@ -484,6 +597,61 @@ void RenderUntilUploaded(UnityRenderingEvent render, std::initializer_list<uzcv_
     CHECK(uploaded);
 }
 
+void TestD3D11Uploads(UnityRenderingEvent render)
+{
+    struct Channel
+    {
+        const AccessUnit& unit;
+        int luma, u, v;
+        ComPtr<ID3D11Texture2D> y = MockUnity::CreateTexture11(DXGI_FORMAT_R8_UNORM, unit.size);
+        ComPtr<ID3D11Texture2D> uv = MockUnity::CreateTexture11(DXGI_FORMAT_R8G8_UNORM, unit.size / 2);
+        ScopedStream stream{CreateStream(unit, UZCV_FORMAT_NV12)};
+        uint64_t uploads = 0;
+    };
+
+    // Replace blue alone, then recreate all three streams with fresh handles and textures.
+    uzcv_stream_t previous = 0;
+    for (int round = 0; round < 2; ++round)
+    {
+        Channel r{red, 81, 90, 240};
+        Channel g{green, 81, 91, 81};
+        for (int replacement = 0; replacement < 2; ++replacement)
+        {
+            Channel b{blue, 41, 240, 110};
+            const auto channels = {&r, &g, &b};
+            for (auto* c : channels)
+            {
+                const auto handle = c->stream.handle;
+                if (!c->uploads)
+                {
+                    CHECK(handle > previous);
+                    previous = handle;
+                    const int size = c->unit.size;
+                    CHECK(uzcv_set_nv12_textures(handle, c->y.Get(), c->uv.Get(), size, size) == UZCV_OK);
+                }
+                Push(handle, c->unit, 0);
+                Push(handle, c->unit, UZCV_PTS_UNKNOWN);
+            }
+            for (const auto* c : channels)
+                CheckDecoded(c->stream.handle, c->unit, 2 * (c->uploads + 1));
+            render(UZCV_RENDER_EVENT_UPDATE);
+            for (auto* c : channels)
+            {
+                ++c->uploads;
+                const auto handle = c->stream.handle;
+                const auto stats = Stats(handle);
+                if (stats.frames_rendered != c->uploads)
+                    std::fprintf(stderr, "D3D11 stream %d: %llu decoded, %llu rendered, %llu dropped\n",
+                        handle, stats.frames_decoded, stats.frames_rendered, stats.frames_dropped);
+                CHECK(stats.frames_rendered == c->uploads);
+                MockUnity::CheckPixels(handle, c->y.Get(), std::array{c->luma});
+                MockUnity::CheckPixels(handle, c->uv.Get(), std::array{c->u, c->v});
+            }
+        }
+    }
+    std::puts("D3D11 WARP NV12 readback passed for three streams, replacement and restart");
+}
+
 void TestD3D12Uploads(UnityRenderingEvent render)
 {
     const auto redStream = CreateStream(red, UZCV_FORMAT_NV12);
@@ -525,34 +693,58 @@ ULONG RefCount(ID3D12Resource* resource)
     return resource->Release();
 }
 
-void TestDeferredRetirement(UnityRenderingEvent render)
+struct QueueGate
 {
-    const auto handle = CreateStream(red, UZCV_FORMAT_NV12);
+    ComPtr<ID3D12Fence> fence;
+    QueueGate()
+    {
+        CHECK_HR(MockUnity::device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
+        CHECK_HR(MockUnity::queue->Wait(fence.Get(), 1));
+    }
+    ~QueueGate() { fence->Signal(1); }
+};
+
+void TestDeferredRetirement(UnityRenderingEvent render, bool cuda = false)
+{
+    const auto handle = CreateStream(red, UZCV_FORMAT_NV12,
+        cuda ? UZCV_BACKEND_CUDA : UZCV_BACKEND_SOFTWARE, cuda);
     const Nv12Textures textures(red.size);
     textures.Bind(handle, red.size);
     Push(handle, red, 0);
     Push(handle, red, UZCV_PTS_UNKNOWN);
     CheckDecoded(handle, red, 2);
+    // Age includes time spent waiting for the first render, even without a PTS.
+    CHECK(uzcv_get_live_frame_age_us(handle) == -1);
+    std::this_thread::sleep_for(40ms);
 
-    struct QueueGate
-    {
-        ComPtr<ID3D12Fence> fence;
-        ~QueueGate() { if (fence) fence->Signal(1); }
-    } gate;
-    CHECK_HR(MockUnity::device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&gate.fence)));
-    CHECK_HR(MockUnity::queue->Wait(gate.fence.Get(), 1));
+    QueueGate gate;
 
     const auto baselineY = RefCount(textures.y.Get());
     const auto baselineUv = RefCount(textures.uv.Get());
     const auto before = MockUnity::frameFenceValue;
     RenderUntilUploaded(render, {handle});
+    const auto age = uzcv_get_live_frame_age_us(handle);
+    CHECK(age >= 35000);
+    std::this_thread::sleep_for(5ms);
+    CHECK(uzcv_get_live_frame_age_us(handle) > age);
+    // A delayed Unity fence must allow a second submission, without reusing either slot.
+    Push(handle, red, 80000);
+    CHECK(WaitUntil([&] { return Stats(handle).queued_frames > 0; }));
+    render(UZCV_RENDER_EVENT_UPDATE);
+    std::printf("Held frame fence: %llu submissions, CUDA=%d\n", Stats(handle).frames_rendered, int(cuda));
+    CHECK(Stats(handle).frames_rendered == 2);
+    CHECK(Stats(handle).zero_copy_active == int(cuda));
+    Push(handle, red, 120000);
+    CHECK(WaitUntil([&] { return Stats(handle).queued_frames > 0; }));
+    render(UZCV_RENDER_EVENT_UPDATE);
+    CHECK(Stats(handle).frames_rendered == 2 && Stats(handle).queued_frames > 0);
     const auto submitted = MockUnity::frameFenceValue;
     CHECK(submitted > before && MockUnity::frameFence->GetCompletedValue() < submitted);
 
     auto destroy = std::async(std::launch::async, [handle] { uzcv_destroy_stream(handle); });
     const bool finishedWhileBlocked = destroy.wait_for(1s) == std::future_status::ready;
-    const bool retainedWhileBlocked = RefCount(textures.y.Get()) > baselineY &&
-        RefCount(textures.uv.Get()) > baselineUv;
+    const bool retainedWhileBlocked = RefCount(textures.y.Get()) >= baselineY + 2 &&
+        RefCount(textures.uv.Get()) >= baselineUv + 2;
     CHECK_HR(gate.fence->Signal(1));
     CHECK(finishedWhileBlocked);
     destroy.get();
@@ -568,13 +760,67 @@ void TestDeferredRetirement(UnityRenderingEvent render)
     std::puts("Destroy returned before GPU completion and retired both texture references after signaling");
 }
 
+void TestLiveAgeLimit(UnityRenderingEvent render, bool cuda)
+{
+    const ScopedStream stream{CreateStream(red, UZCV_FORMAT_NV12,
+        cuda ? UZCV_BACKEND_CUDA : UZCV_BACKEND_SOFTWARE, cuda)};
+    const auto h = stream.handle;
+    const Nv12Textures textures(red.size);
+    textures.Bind(h, red.size);
+    for (int i = 0; i < 4; ++i) Push(h, red, UZCV_PTS_UNKNOWN);
+    CHECK(WaitUntil([&] {
+        const auto s = Stats(h);
+        // FFmpeg's two-thread software decoder may retain its last picture.
+        return s.frames_decoded >= 3 && s.queued_frames + s.frames_dropped == s.frames_decoded;
+    }));
+    CHECK(uzcv_set_live_frame_age_limit_ms(h, 25) == UZCV_OK);
+    std::this_thread::sleep_for(50ms);
+    render(UZCV_RENDER_EVENT_UPDATE);
+    const auto old = Stats(h);
+    CHECK(!old.frames_rendered && !old.queued_frames && old.frames_dropped == old.frames_decoded);
+    CHECK(uzcv_get_live_frame_age_us(h) == -1);
+    CHECK(uzcv_set_live_frame_age_limit_ms(h, 1000) == UZCV_OK);
+    for (int i = 0; i < 3; ++i) Push(h, red, i * 40000);
+    RenderUntilUploaded(render, {h});
+    CHECK(uzcv_get_live_frame_age_us(h) >= 0);
+    CHECK(Stats(h).zero_copy_active == int(cuda));
+    textures.CheckColor(81, 90, 240);
+    std::printf("Expired live pictures discarded and fresh output restored, CUDA=%d\n", int(cuda));
+}
+
+void TestRetirementPressure(UnityRenderingEvent render)
+{
+    const Nv12Textures textures(red.size);
+    const auto initial = RefCount(textures.y.Get());
+    QueueGate gate;
+    int submitted = 0;
+    for (int i = 0; i < 48; ++i)
+    {
+        const ScopedStream stream{CreateStream(red, UZCV_FORMAT_NV12)};
+        textures.Bind(stream.handle, red.size);
+        Push(stream.handle, red, 0);
+        Push(stream.handle, red, 16000);
+        CheckDecoded(stream.handle, red, 2);
+        render(UZCV_RENDER_EVENT_UPDATE);
+        if (Stats(stream.handle).frames_rendered) ++submitted;
+    }
+    const auto held = RefCount(textures.y.Get()) - initial;
+    CHECK_HR(gate.fence->Signal(1));
+    MockUnity::WaitForGpu();
+    CHECK(WaitUntil([&] { return RefCount(textures.y.Get()) == initial; }));
+    std::fprintf(stderr, "Retirement pressure: %d/48 submitted, %lu held target references\n", submitted, held);
+    CHECK(submitted > 0 && submitted < 48 && held >= static_cast<ULONG>(submitted));
+}
+
 void TestD3D12Mp4(UnityRenderingEvent render, const TempMp4& h264, bool rawZeroCopyActive)
 {
     const Nv12Textures textures(kH264Mp4Size);
     const ScopedStream stream{CreateStream(UZCV_CODEC_AUTO, UZCV_FORMAT_NV12, UZCV_BACKEND_AUTO, true)};
     textures.Bind(stream.handle, kH264Mp4Size);
     h264.Open(stream.handle);
+    CHECK(uzcv_set_live_frame_age_limit_ms(stream.handle, 1) == UZCV_OK);
     RenderUntilUploaded(render, {stream.handle});
+    CHECK(uzcv_get_live_frame_age_us(stream.handle) == -1);
     const auto stats = Stats(stream.handle);
     std::printf("MP4 NV12 readback: active_backend=%d, zero_copy_active=%d\n",
         stats.active_backend, stats.zero_copy_active);
@@ -586,24 +832,78 @@ void TestD3D12Mp4(UnityRenderingEvent render, const TempMp4& h264, bool rawZeroC
     textures.CheckColor(81, 90, 240);
 }
 
-void TestD3D12(const TempMp4& h264)
+void TestHardwareDecoders(UnityRenderingEvent render)
 {
-    auto interfaces = MockUnity::Initialize();
+    const AccessUnit blue192{"HEVC blue 192", UZCV_CODEC_HEVC, 192, kHevcBlue192, sizeof(kHevcBlue192)};
+    for (const auto backend : {UZCV_BACKEND_D3D11VA, UZCV_BACKEND_D3D12VA, UZCV_BACKEND_CUDA})
+    {
+        // Test decode independently of the optional separate-DPB feature of D3D12VA.
+        const bool zeroCopy = backend == UZCV_BACKEND_CUDA;
+        std::printf("Checking forced backend %d, zero_copy=%d\n", backend, zeroCopy);
+        const Nv12Textures h264(red.size), hevc(blue192.size);
+        const ScopedStream r{CreateStream(red, UZCV_FORMAT_NV12, backend, zeroCopy)};
+        const ScopedStream b{CreateStream(blue192, UZCV_FORMAT_NV12, backend, zeroCopy)};
+        h264.Bind(r.handle, red.size);
+        hevc.Bind(b.handle, blue192.size);
+        for (int i = 0; i < 4; ++i)
+        {
+            Push(r.handle, red, i * 40000);
+            Push(b.handle, blue192, i * 40000);
+        }
+        CheckDecoded(r.handle, red, 4);
+        CheckDecoded(b.handle, blue192, 4);
+        RenderUntilUploaded(render, {r.handle, b.handle});
+        h264.CheckColor(81, 90, 240);
+        hevc.CheckColor(41, 240, 110);
+        for (const auto handle : {r.handle, b.handle})
+        {
+            const auto stats = Stats(handle);
+            CHECK(stats.active_backend == backend);
+            CHECK(uzcv_get_live_frame_age_us(handle) >= 0);
+            CHECK(stats.zero_copy_active == int(zeroCopy));
+        }
+        std::printf("H.264 + HEVC pixel readback passed for backend %d\n", backend);
+    }
+}
+
+void TestRenderers(const TempMp4& h264, bool requireGpu)
+{
     // Resolve the Unity entry points as Unity does. The headers declare plugin exports.
     const auto module = GetModuleHandleW(L"UnityZeroCopyVideo.dll");
     CHECK(module);
     const auto load = reinterpret_cast<decltype(&UnityPluginLoad)>(GetProcAddress(module, "UnityPluginLoad"));
     const auto unload = reinterpret_cast<decltype(&UnityPluginUnload)>(GetProcAddress(module, "UnityPluginUnload"));
     CHECK(load && unload);
-    load(&interfaces);
-    CHECK(MockUnity::deviceEvent);
-    MockUnity::deviceEvent(kUnityGfxDeviceEventInitialize);
-    CHECK(MockUnity::configured);
-    const auto render = reinterpret_cast<UnityRenderingEvent>(uzcv_get_render_event_func());
-    CHECK(render);
+    IUnityInterfaces interfaces{};
+    auto loadRenderer = [&](UnityGfxRenderer renderer) {
+        interfaces = MockUnity::Initialize(renderer);
+        load(&interfaces);
+        CHECK(MockUnity::deviceEvent);
+        MockUnity::deviceEvent(kUnityGfxDeviceEventInitialize);
+        const auto render = reinterpret_cast<UnityRenderingEvent>(uzcv_get_render_event_func());
+        CHECK(render);
+        return render;
+    };
 
+    TestD3D11Uploads(loadRenderer(kUnityGfxRendererD3D11));
+    unload();
+    CHECK(MockUnity::deviceEvent == nullptr);
+    CHECK_HR(MockUnity::device11->GetDeviceRemovedReason());
+    MockUnity::context11.Reset();
+    MockUnity::device11.Reset();
+
+    const auto render = loadRenderer(kUnityGfxRendererD3D12);
+    CHECK(MockUnity::configured);
     TestD3D12Uploads(render);
     TestDeferredRetirement(render);
+    TestLiveAgeLimit(render, false);
+    TestRetirementPressure(render);
+    if (requireGpu)
+    {
+        TestDeferredRetirement(render, true);
+        TestLiveAgeLimit(render, true);
+        TestHardwareDecoders(render);
+    }
 
     const auto handle = CreateStream(red, UZCV_FORMAT_NV12, UZCV_BACKEND_AUTO, true);
     const Nv12Textures textures(red.size);
@@ -617,6 +917,8 @@ void TestD3D12(const TempMp4& h264)
     std::printf("Shared-device AUTO readback: active_backend=%d, zero_copy_active=%d\n",
         stats.active_backend, stats.zero_copy_active);
     CHECK(stats.zero_copy_active == 0 || stats.zero_copy_active == 1);
+    if (requireGpu)
+        CHECK(stats.zero_copy_active == 1);
     if (stats.zero_copy_active)
         CHECK(stats.active_backend == UZCV_BACKEND_D3D12VA || stats.active_backend == UZCV_BACKEND_CUDA);
 
@@ -634,10 +936,12 @@ void TestD3D12(const TempMp4& h264)
 }
 }
 
-int main()
+int main(int argc, char** argv)
 {
     try
     {
+        CHECK(argc == 1 || (argc == 2 && std::string(argv[1]) == "--require-gpu"));
+        TestFrameSelection();
         TestLifecycle();
         const TempMp4 h264;
         const TempMp4 hevc;
@@ -645,7 +949,7 @@ int main()
         hevc.Write(kHevcMp4);
         TestMp4Playback(h264, hevc);
         TestMp4Cancellation(h264);
-        TestD3D12(h264);
+        TestRenderers(h264, argc == 2);
         return EXIT_SUCCESS;
     }
     catch (const std::exception& error)

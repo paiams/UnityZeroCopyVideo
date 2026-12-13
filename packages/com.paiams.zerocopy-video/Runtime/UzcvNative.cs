@@ -124,6 +124,12 @@ namespace UnityZeroCopyVideo
         public static extern UzcvResult uzcv_get_stats(int stream, out UzcvStreamStats stats);
 
         [DllImport(Library, CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+        public static extern long uzcv_get_live_frame_age_us(int stream);
+
+        [DllImport(Library, CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
+        public static extern UzcvResult uzcv_set_live_frame_age_limit_ms(int stream, int limitMs);
+
+        [DllImport(Library, CallingConvention = CallingConvention.StdCall, ExactSpelling = true)]
         public static extern IntPtr uzcv_get_render_event_func();
 
         // Uninstall before unloading or reloading the scripting domain.

@@ -116,7 +116,9 @@ public:
         const int height = frame->height;
         const uint32_t colorInfo = (static_cast<uint32_t>(frame->colorSpace) << 2) |
             (frame->fullRange ? 2u : 0u) | 1u;
+        frame->readyAt = std::chrono::steady_clock::now();
         ready_.push_back(std::move(frame));
+        lastReady_ = ready_.back()->readyAt.time_since_epoch().count();
         latestColorInfo_ = colorInfo;
         latestResolution_ = (static_cast<uint64_t>(width) << 32) | static_cast<uint32_t>(height);
         ++framesProduced_;
@@ -125,15 +127,30 @@ public:
         assert(ready_.size() <= maxQueued_);
     }
 
-    std::shared_ptr<DecodedFrameBuffer> TryPopLatest(uint64_t* generation = nullptr)
+    template<typename Ready>
+    std::shared_ptr<DecodedFrameBuffer> TryPopReady(uint64_t& generation, Ready isReady)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        while (ready_.size() > 1)
-            DropOldest();
-        if (ready_.empty())
-            return nullptr;
-        if (generation)
-            *generation = generation_;
+        // A newer, unfinished decode must not starve a completed surface.
+        size_t count = ready_.size();
+        while (count && !isReady(*ready_[count - 1])) --count;
+        if (!count) return nullptr;
+
+        // A camera read can deliver three frames within one 120 Hz render tick.
+        // Keep a short batch in order, but skip ahead after a stall or a format change.
+        const auto& oldest = *ready_.front();
+        const auto& newest = *ready_.back();
+        const bool burst = count == 3 && newest.readyAt - oldest.readyAt <= std::chrono::milliseconds(8);
+        if (count == ready_.size() && (count == 2 || burst) &&
+            std::chrono::steady_clock::now() - oldest.readyAt <= std::chrono::milliseconds(25) &&
+            std::all_of(ready_.begin(), ready_.end() - 1, [&](const auto& frame) {
+                return frame->width == newest.width && frame->height == newest.height &&
+                    frame->colorSpace == newest.colorSpace && frame->fullRange == newest.fullRange &&
+                    isReady(*frame);
+            }))
+            count = 1;
+        while (count-- > 1) DropOldest();
+        generation = generation_;
         auto frame = std::move(ready_.front());
         ready_.pop_front();
         return frame;
@@ -147,8 +164,8 @@ public:
             ready_.push_back(std::move(frame));
             return;
         }
-        if (generation == generation_)
-            ++framesDropped_;
+        // A discontinuity can invalidate a frame already borrowed by the renderer.
+        ++framesDropped_;
         RecycleLocked(std::move(frame));
     }
 
@@ -178,7 +195,15 @@ public:
         {
             latestResolution_ = 0;
             latestColorInfo_ = 0;
+            lastReady_ = 0;
         }
+    }
+
+    void DiscardPending()
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++generation_;
+        while (!ready_.empty()) DropOldest();
     }
 
     bool GetLatestResolution(int& width, int& height) const
@@ -200,6 +225,11 @@ public:
     }
 
     uint64_t GetProducedCount() const { return framesProduced_; }
+    std::chrono::steady_clock::time_point LastReady() const
+    {
+        using Clock = std::chrono::steady_clock;
+        return Clock::time_point(Clock::duration(lastReady_.load()));
+    }
     uint64_t GetDroppedCount() const { return framesDropped_; }
     uint64_t GetPoolAllocCount() const { return poolAllocCount_; }
 
@@ -263,6 +293,7 @@ private:
     std::atomic<uint64_t> latestResolution_{0};
     std::atomic<uint32_t> latestColorInfo_{0};
     std::atomic<uint64_t> framesProduced_{0};
+    std::atomic<std::chrono::steady_clock::duration::rep> lastReady_{0};
     std::atomic<uint64_t> framesDropped_{0};
     std::atomic<uint64_t> poolAllocCount_{0};
 };

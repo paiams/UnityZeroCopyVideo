@@ -15,6 +15,10 @@ namespace UnityZeroCopyVideo
         public UzcvOutputFormat OutputFormat = UzcvOutputFormat.NV12;
         public bool EnableZeroCopy = true;
         [Min(0)] public int MaxQueuedFrames;
+        [Tooltip("Hide a stalled raw input after this many seconds without a texture update. Set to 0 to hold the last frame.")]
+        [Min(0)] public float RawFrameTimeout = 2f;
+        [Tooltip("Discard and hide raw and live URL pictures older than this many milliseconds since packet enqueue. Zero disables this limit.")]
+        [Min(0)] public int MaxLiveFrameAgeMs;
         public string SourceUrl;
         public Renderer TargetRenderer;
         public bool FlipVertical = true;
@@ -25,9 +29,13 @@ namespace UnityZeroCopyVideo
         private Material videoMaterial;
         private Vector2 originalScale;
         private Vector2 originalOffset;
+        private bool urlSelected;
+        private int appliedAgeLimitMs;
+        private double lastRenderTime;
 
         public UzcvStreamStats LatestStats { get; private set; }
         public bool IsOpen => Volatile.Read(ref stream) != null;
+        public long LiveFrameAgeUs => Volatile.Read(ref stream)?.LiveFrameAgeUs ?? -1;
 
         public void Open()
         {
@@ -55,10 +63,22 @@ namespace UnityZeroCopyVideo
             if (!IsOpen)
                 CreateStream();
 
-            return stream.OpenUrl(url);
+            var result = stream.OpenUrl(url);
+            if (result == UzcvResult.Ok)
+            {
+                urlSelected = true;
+                ResetPresentation();
+            }
+            return result;
         }
 
-        public void CloseUrl() => stream?.CloseUrl();
+        public void CloseUrl()
+        {
+            if (!urlSelected) return;
+            stream?.CloseUrl();
+            urlSelected = false;
+            ResetPresentation();
+        }
 
         private void CreateStream()
         {
@@ -79,9 +99,16 @@ namespace UnityZeroCopyVideo
         public void Close()
         {
             var closingStream = Interlocked.Exchange(ref stream, null);
-            ReleaseMaterial();
-            LatestStats = default;
+            appliedAgeLimitMs = 0;
+            urlSelected = false;
+            ResetPresentation();
             closingStream?.Dispose();
+        }
+
+        private void ResetPresentation()
+        {
+            if (videoMaterial) ReleaseMaterial();
+            LatestStats = default;
         }
 
         public UzcvResult PushPacket(byte[] data, int length, long ptsUs = UzcvNative.PtsUnknown)
@@ -92,33 +119,49 @@ namespace UnityZeroCopyVideo
         private void Update()
         {
             var currentStream = stream;
-            if (currentStream == null || !currentStream.TryGetStats(out var stats))
+            if (currentStream == null)
                 return;
+            int limitMs = Math.Max(0, MaxLiveFrameAgeMs);
+            if (limitMs != appliedAgeLimitMs && currentStream.SetLiveFrameAgeLimitMs(limitMs) == UzcvResult.Ok)
+                appliedAgeLimitMs = limitMs;
+            if (!currentStream.TryGetStats(out var stats))
+            {
+                ResetPresentation();
+                return;
+            }
 
+            double now = Time.unscaledTimeAsDouble;
+            if (stats.FramesRendered != LatestStats.FramesRendered) lastRenderTime = now;
             LatestStats = stats;
-            if (boundRenderer != TargetRenderer)
+            if (videoMaterial && boundRenderer != TargetRenderer)
                 ReleaseMaterial();
 
-            if (stats.Width > 0 && stats.Height > 0 && currentStream.EnsureTextures(stats.Width, stats.Height))
+            // Bind before the first upload, but do not display an old texture across source changes.
+            if (stats.Width <= 0 || stats.Height <= 0 || !currentStream.EnsureTextures(stats.Width, stats.Height) ||
+                stats.FramesRendered == 0 || (!urlSelected && RawFrameTimeout > 0 && now - lastRenderTime >= RawFrameTimeout) ||
+                (limitMs > 0 && currentStream.LiveFrameAgeUs >= limitMs * 1000L))
             {
-                EnsureMaterial();
-                if (videoMaterial)
+                if (videoMaterial) ReleaseMaterial();
+                return;
+            }
+
+            EnsureMaterial();
+            if (videoMaterial)
+            {
+                currentStream.ApplyToMaterial(videoMaterial, stats);
+                videoMaterial.SetFloat(FlipVerticalProperty, FlipVertical ? 1f : 0f);
+                if (currentStream.OutputFormat == UzcvOutputFormat.RGBA)
                 {
-                    currentStream.ApplyToMaterial(videoMaterial, stats);
-                    videoMaterial.SetFloat(FlipVerticalProperty, FlipVertical ? 1f : 0f);
-                    if (currentStream.OutputFormat == UzcvOutputFormat.RGBA)
+                    // The shader's RGBA path samples the transformed UV directly.
+                    var scale = originalScale;
+                    var offset = originalOffset;
+                    if (FlipVertical)
                     {
-                        // The shader's RGBA path samples the transformed UV directly.
-                        var scale = originalScale;
-                        var offset = originalOffset;
-                        if (FlipVertical)
-                        {
-                            scale.y = -scale.y;
-                            offset.y = 1f - offset.y;
-                        }
-                        videoMaterial.SetTextureScale(MainTex, scale);
-                        videoMaterial.SetTextureOffset(MainTex, offset);
+                        scale.y = -scale.y;
+                        offset.y = 1f - offset.y;
                     }
+                    videoMaterial.SetTextureScale(MainTex, scale);
+                    videoMaterial.SetTextureOffset(MainTex, offset);
                 }
             }
         }

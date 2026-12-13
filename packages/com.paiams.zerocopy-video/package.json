@@ -1,8 +1,8 @@
 {
   "name": "com.paiams.zerocopy-video",
-  "version": "0.1.0-exp.1",
+  "version": "0.1.0-exp.4",
   "displayName": "Unity Zero-Copy Video",
-  "description": "Low-latency hardware-accelerated H.264/H.265 video decoding with D3D12/CUDA/Metal/Vulkan zero-copy NV12 texture uploads for Unity.",
+  "description": "Low-latency H.264/H.265 decoding for Unity. Hardware acceleration and zero-copy NV12 uploads depend on the native plugin build, graphics API and device.",
   "unity": "6000.0",
   "keywords": [
     "video",
@@ -18,13 +18,8 @@
   ],
   "samples": [
     {
-      "displayName": "Dual-Fisheye Skybox",
-      "description": "Dual-stream 360 fisheye skybox shader using NV12Decode.hlsl.",
-      "path": "Samples~/DualFisheyeSkybox"
-    },
-    {
       "displayName": "Custom SDK Adapter",
-      "description": "Feed external SDK packets into a decoder and bind its NV12 planes to a material.",
+      "description": "Template for connecting your SDK callback and binding NV12 planes to a material. No camera SDK or input is included.",
       "path": "Samples~/CustomSdkAdapter"
     }
   ]

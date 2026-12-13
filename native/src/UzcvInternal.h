@@ -3,6 +3,7 @@
 #include "uzcv_api.h"
 
 #include <array>
+#include <chrono>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -40,6 +41,7 @@ struct VulkanExternalMemoryCapability
 };
 
 enum class GpuFrameType { None, D3D12, Vulkan, MetalCVPixelBuffer };
+constexpr size_t kD3D12UploadSlots = 2;
 
 struct DecodedFrameBuffer
 {
@@ -57,7 +59,9 @@ struct DecodedFrameBuffer
     int32_t colorSpace = UZCV_CS_BT709;
     int32_t fullRange = 0;
     int64_t ptsUs = UZCV_PTS_UNKNOWN;
+    int64_t receivedUs = 0;
     uint64_t frameIndex = 0;
+    std::chrono::steady_clock::time_point readyAt;
 
     GpuFrameType gpuFrameType = GpuFrameType::None;
     std::shared_ptr<void> gpuFrameOwner;

@@ -1,0 +1,7 @@
+scripts/*.sh text eol=lf
+scripts/*.ps1 text eol=lf
+scripts/*.sha256 text eol=lf
+ThirdPartyLicenses/*.txt text eol=lf
+UnitySample/Assets/StreamingAssets/*.h264 binary
+UnitySample/Assets/StreamingAssets/*.h265 binary
+UnitySample/Assets/StreamingAssets/*.mp4 binary

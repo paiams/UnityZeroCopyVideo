@@ -3,6 +3,7 @@
 #include "FrameQueue.h"
 
 #include <condition_variable>
+#include <shared_mutex>
 #include <thread>
 
 extern "C"
@@ -22,7 +23,8 @@ public:
 
     bool Start(const uzcv_stream_config_t& config, void* sharedD3D12Device = nullptr,
         std::shared_ptr<VulkanExternalMemoryCapability> vulkanCapability = nullptr);
-    bool EnqueuePacket(const uint8_t* data, size_t size, int64_t ptsUs);
+    bool EnqueuePacket(const uint8_t* data, size_t size, int64_t ptsUs, bool live = true);
+    void DropCorruptPacket();
     bool Flush(int timeoutMs = 2000);
     void Stop();
 
@@ -31,7 +33,15 @@ public:
     BoundedFrameQueue& GetFrameQueue() { return frames_; }
     void GetStats(uzcv_stream_stats_t& stats) const;
     uzcv_stream_stats_t GetStats() const;
-    void NotifyFrameRendered(bool gpu = false) { ++framesRendered_; zeroCopyActive_ = gpu; }
+    int64_t LiveFrameAgeUs() const;
+    void SetLiveFrameAgeLimitMs(int32_t ms) { ageLimitUs_ = int64_t{ms} * 1000; }
+    bool Expired(int64_t receivedUs) const;
+    void NotifyFrameRendered(bool gpu, int64_t receivedUs)
+    {
+        renderedInputUs_ = receivedUs;
+        zeroCopyActive_ = gpu;
+        ++framesRendered_;
+    }
     bool IsRenderCopyDisabled() const { return renderCopyFailed_.load(); }
     void DisableRenderCopy() { renderCopyFailed_ = true; zeroCopyActive_ = false; }
     void DisableVulkanCopy(const char* message);
@@ -44,6 +54,8 @@ private:
     {
         std::shared_ptr<AVPacket> packet;
         uint64_t flushId = 0;
+        bool discontinuity = false;
+        bool live = false;
     };
 
     enum class DecodeOutcome
@@ -67,12 +79,13 @@ private:
 
     static constexpr size_t maxPackets = 60;
     static constexpr size_t maxReplayPackets = 8;
-    mutable std::mutex lifecycleMutex_;
+    mutable std::shared_mutex lifecycleMutex_;
     std::mutex workMutex_;
     std::condition_variable workChanged_;
     std::deque<Work> work_;
     std::thread worker_;
     bool running_ = false;
+    bool waitingForKey_ = false;
     uint64_t session_ = 0;
     uint64_t flushRequested_ = 0;
     uint64_t flushCompleted_ = 0;
@@ -94,6 +107,9 @@ private:
     void* sharedD3D12Device_ = nullptr;
     bool usingSharedD3D12Device_ = false;
     std::shared_ptr<CudaD3D12Transfer> cudaTransfer_;
+#ifdef UZCV_CUDA_D3D12
+    std::shared_ptr<AVBufferRef> cudaDevice_;
+#endif
     std::shared_ptr<VulkanExternalMemoryCapability> vulkanCapability_;
     std::shared_ptr<CudaVulkanTransfer> cudaVulkanTransfer_;
     std::atomic<bool> renderCopyFailed_{false};
@@ -113,4 +129,6 @@ private:
     std::atomic<uint64_t> packetsDropped_{0};
     std::atomic<uint64_t> framesDecoded_{0};
     std::atomic<uint64_t> framesRendered_{0};
+    std::atomic<int64_t> renderedInputUs_{0};
+    std::atomic<int64_t> ageLimitUs_{0};
 };
