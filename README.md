@@ -2,64 +2,136 @@
 
 # UnityZeroCopyVideo
 
-**Unity 6 zero-copy multi-stream video decoder backend for external camera, drone, robot, and custom network SDKs.**
+**English** · [한국어](README.ko.md)
 
-[![Licenses](https://img.shields.io/badge/Licenses-MIT%20%2B%20third%20party-blue?style=flat-square)](#license)
-[![Unity: 6000.0+](https://img.shields.io/badge/Unity-6000.0%2B-000000?style=flat-square&logo=unity&logoColor=white)](#quick-start)
-[![C ABI: v1](https://img.shields.io/badge/C%20ABI-v1-2EA44F?style=flat-square)](native/include/uzcv_api.h)
-[![Backends: D3D12 · Vulkan · Metal](https://img.shields.io/badge/Backends-D3D12%20%C2%B7%20Vulkan%20%C2%B7%20Metal-5C2D91?style=flat-square)](#backend-support)
+[![Unity 6000.0.81f1 tested](https://img.shields.io/badge/Unity-6000.0.81f1-181818?logo=unity&logoColor=white)](UnitySample/ProjectSettings/ProjectVersion.txt)
+[![Codecs — H.264 and HEVC](https://img.shields.io/badge/Codecs-H.264%20%7C%20HEVC-007ec6)](#camera-sdk)
+[![Graphics APIs — D3D12, D3D11, Vulkan, Metal](https://img.shields.io/badge/APIs-D3D12%20%7C%20D3D11%20%7C%20Vulkan%20%7C%20Metal-e05d21)](#backend-support)
+[![C ABI v1](https://img.shields.io/badge/C%20ABI-v1-548000)](native/include/uzcv_api.h)
 
-**English** | [한국어](README.ko.md)
+Decode multiple live feeds from camera SDKs or RTSP into [Unity 6 textures](#custom-shaders).
 
-[Why](#why-unityzerocopyvideo) · [Benchmarks](#benchmarks) · [Quick Start](#quick-start) · [Backends](#backend-support) · [Build & Test](#build-and-test) · [Roadmap](#roadmap)
+[Quick start](#quick-start) · [Camera SDK](#camera-sdk) · [RTSP](#rtsp) · [4 × 1080p60 test](#benchmarks) · [Backends](#backend-support) · [Build and test](#build-and-test)
 
 </div>
 
 ---
 
-## Why UnityZeroCopyVideo?
+Building a robot operator console or a drone ground station? Pass compressed video straight from your camera SDK’s callback thread, without remuxing or running a local server. If the camera already streams over RTSP, open its URL instead.
 
-`UnityZeroCopyVideo` is a lightweight native decoder backend for Unity 6 that pushes raw Annex-B H.264/HEVC bitstreams straight into Unity GPU textures with minimal render-thread and CPU overhead.
+**Zero-copy NV12 on Windows x64.** With NVDEC, CUDA and Direct3D 12, decoded pixels stay on the GPU all the way to your shader. The plugin copies the compressed input. Check `player.LatestStats.ZeroCopyActive == 1` for each feed.
 
-- **GPU NV12**: CUDA–D3D12 interop avoids a CPU round trip for decoded pixels on supported hardware. Direct `D3D12VA` output requires `libavcodec 62.28.x` and compatible decoder capabilities. Check `ZeroCopyActive` at runtime: hardware decoding alone does not rule out CPU staging.
-- **First-Class `uzcv_push_packet`**: Push raw Annex-B H.264/HEVC elementary packets directly from any background SDK thread via `uzcv_push_packet` (C/C++) or `ZeroCopyVideoStream.PushPacket(IntPtr, ...)` (C#) — no remuxing, no local loopback server.
-- **Dynamic `1..N` Multi-Stream**: Manage arbitrary concurrent `uzcv_stream_t` handles inside a single native engine with bounded low-latency frame queues and non-blocking, fence-driven D3D12 slot retirement.
-- **Y/UV textures and color metadata**: Use `YTexture` (`R8`), `UVTexture` (`RG16`), color space (`BT.709` / `BT.601` / `BT.2020`) and range (`Limited` / `Full`) with [`NV12Decode.hlsl`](packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl). See [`UnlitNV12.shader`](packages/com.paiams.zerocopy-video/Runtime/Shaders/UnlitNV12.shader) for a working example.
+| What you have | Where to start |
+| --- | --- |
+| Annex B packets from a camera or drone SDK | [C# callback adapter](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/CustomSdkAdapterExample.cs) for `IntPtr` or `byte[]`, or [`uzcv_push_packet`](native/include/uzcv_api.h) from C++ |
+| An IP camera with an RTSP URL | [Open the URL](#rtsp) and let the plugin reconnect if the feed stops |
+| A feed that falls behind under load | [Set a frame age limit](#stale-frames) to hide outdated pictures |
+| A custom shader or a multi-camera display | Sample [Y and UV textures](#custom-shaders) directly and give each feed its own material |
+| No camera yet | [Run the four-stream demo](#four-stream-demo) with synthetic clips |
 
-```mermaid
-flowchart LR
-    Src["External SDK / URL<br/>(Annex-B H.264 / HEVC)"] --> Push["uzcv_push_packet<br/>(Any Thread)"]
-    Push --> Dec["HW Decoder<br/>(NVDEC / D3D12VA / VideoToolbox)"]
-    Dec -->|"Zero-Copy"| ZC["GPU Zero-Copy NV12<br/>(CUDA / D3D12VA / CVMetalTextureCache)"]
-    Dec -.->|"Auto Fallback"| CPU["CPU-Staged NV12 / RGBA"]
-    ZC --> Tex["Unity R8 / RG16 Textures<br/>(YTexture + UVTexture)"]
-    CPU --> Tex
-    Tex --> Shader["Custom Shader<br/>(NV12Decode.hlsl / URP / HDRP)"]
+## Quick start
+
+**[Windows x64 package](docs/WINDOWS.md) · D3D12 and D3D11 · Experimental `0.1.0-exp.4`**
+
+1. **From a clone**, [build the Windows package](docs/WINDOWS.md#rebuild-the-same-inputs) to get the installable tarball and demo ZIP.
+2. **With the package**, choose **Install package from tarball…** in Unity Package Manager and select `com.paiams.zerocopy-video-win-x64.tgz`. Keep it in place. Install the [x64 Visual C++ runtime](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist). The package includes FFmpeg and runs without the CUDA Toolkit.
+3. Put a material using [`UnityZeroCopyVideo/UnlitNV12`](packages/com.paiams.zerocopy-video/Runtime/Shaders/UnlitNV12.shader) on a Quad. Add [`ZeroCopyVideoPlayer`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoPlayer.cs) and assign the Quad’s Renderer to **Target Renderer**. Use one player per feed.
+
+### Camera SDK
+
+For a managed callback, leave **Source URL** empty. Select **H264** or **HEVC** to match the SDK. Call `player.Open()` on Unity’s main thread before registering the callback. In your SDK bridge, import `UnityZeroCopyVideo` and keep a reference to the enabled component as `player`.
+
+```csharp
+public UzcvResult OnAccessUnit(byte[] data, int length, long ptsUs)
+    => player.PushPacket(data, length, ptsUs);
 ```
 
-> [!NOTE]
-> **Non-Goals**: `UnityZeroCopyVideo` is a **decoder backend**, not a general-purpose media player.
-> - `uzcv_open_url` (`libavformat`: MP4 / RTSP / UDP / RTMP) lets you test the decoder without a camera SDK.
-> - Audio decoding/mixing, A/V synchronization, timeline/seeking UI, subtitles, HLS/DASH adaptive bitrate streaming, and DRM are intentionally out of scope.
+Send **one complete Annex B access unit per call** in decode order. Start with the codec parameter sets and a keyframe. Pass timestamps in microseconds or use `UzcvNative.PtsUnknown`. Keep the buffer valid until the call returns. Check the return code on each call. Before calling `Close()`, unregister the callback and wait for outstanding calls to finish.
 
----
+<details>
+<summary>SDK-owned pointers and native C++ callbacks</summary>
+
+For an `IntPtr`, use [`ZeroCopyVideoStream.PushPacket`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoStream.cs) directly. The [adapter example](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/README.md) covers stream creation, material binding, render events and teardown.
+
+For a native callback, use the header and import library in `Documentation~/native/`. Pass the new `stream.Handle` to your bridge each time the stream opens.
+
+```cpp
+#include "uzcv_api.h"
+
+int32_t on_packet(uzcv_stream_t stream, const uint8_t* data, size_t size, int64_t pts_us)
+{
+    return uzcv_push_packet(stream, data, size, pts_us, 0);
+}
+```
+
+</details>
+
+### RTSP
+
+Save this as `RtspFeed.cs` and attach it to the same Quad as the enabled player. Set **Url** in the Inspector. A successful `OpenUrl` call starts an asynchronous connection. Watch `player.LatestStats.FramesRendered` for the first texture submission.
+
+```csharp
+using UnityEngine;
+using UnityZeroCopyVideo;
+
+[RequireComponent(typeof(ZeroCopyVideoPlayer))]
+public sealed class RtspFeed : MonoBehaviour
+{
+    [SerializeField] string url = "";
+    ZeroCopyVideoPlayer player;
+
+    void OnEnable()
+    {
+        player = GetComponent<ZeroCopyVideoPlayer>();
+        player.Codec = UzcvCodec.Auto;
+        player.MaxLiveFrameAgeMs = 250;
+        var result = player.OpenUrl(url);
+        if (result != UzcvResult.Ok)
+            Debug.LogError($"Could not start camera feed ({result})", this);
+    }
+
+    void OnDisable() => player.Close();
+}
+```
+
+RTSP, RTP, UDP and RTMP retry after transient disconnects or three seconds without new decoded video during playback. Local files and HTTP downloads stop at EOF. Counters reset on reconnect.
+
+### Stale frames
+
+A frame counter can keep climbing while the picture falls behind. Set `MaxLiveFrameAgeMs` per camera to drop expired frames and hide old output on the next Unity update. This works for SDK packets and live URLs. The example uses 250 ms. The default is 0 (off).
+
+`player.LiveFrameAgeUs` measures microseconds since the last submitted picture’s packet entered the local decoder. It excludes earlier capture and network delay. Check `player.LatestStats.PacketsDropped` for discarded compressed input and `FramesDropped` for pictures discarded after decoding.
+
+### Four-stream demo
+
+Extract `UnityZeroCopyVideo-Windows-test.zip`, keep the tarball beside `UnitySample/`, then open that project and play [MultiStreamSample.unity](UnitySample/Assets/Scenes/MultiStreamSample.unity). Choose **Restart All Streams** on `SampleController`. Check that all four `Rendered` counters advance again.
+
+The scene uses [256 × 256 test patterns](UnitySample/SAMPLE_MEDIA.md). On the tested RTX 3080, D3D12 reported zero-copy for H.264 NV12, HEVC NV12 and MP4 NV12. The RGBA feed used CPU staging. The 1080p load test below uses a different source.
+
+### Custom shaders
+
+[`ZeroCopyVideoStream`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoStream.cs) exposes `YTexture` (R8) and `UVTexture` (RG16). Use [`NV12Decode.hlsl`](packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl) with the stream’s color space and range. Refresh bindings after a resolution change. The [SDK sample](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/CustomSdkAdapterExample.cs) shows where to call `EnsureTextures` and `IssueRenderEvent`.
 
 ## Benchmarks
 
-The figures below are earlier reference measurements. See [Windows candidate validation](docs/WINDOWS-REVIEW.md) for the controlled comparisons.
+The load test fed **four synthetic H.264 streams at 1080p60 each** into a Unity 6000.0.81f1 Windows Player. It ran on an i9-12900K and RTX 3080 with D3D12, CUDA and NV12, targeting 120 FPS with VSync off. The four-stream test used the default age limit (off).
 
-Measured with [`native/tests/uzcv_benchmark.cpp`](native/tests/uzcv_benchmark.cpp) (`--frames 180 --fps 60`) on **Intel Core i9-12900K (16C/24T) + NVIDIA GeForce RTX 3080 (Driver `32.0.16.2101`)**, Windows D3D12 + FFmpeg 8.1 LGPL.
+| Test | Observed result |
+| --- | --- |
+| `exp.4` · Two 45-second runs | 10,770 and 10,754 of 10,800 frames submitted. All 30 and 46 drops occurred during startup. P95 pixel latency was **31.35 ms** and **31.08 ms**. |
+| `exp.4` · Restart all four feeds | All 10 D3D12 and 4 D3D11 restarts restored all four pictures. |
+| `exp.4` · Local RTSP interruption | All four reconnects across two runs restored the expected color and resolution within 1.49–1.99 seconds of the sender restarting. |
 
-### Headline: 8 × 1080p60 (480 Aggregate FPS)
+Pixel latency runs from packet submission to reading a frame ID from a Unity render target. It excludes camera exposure and display scanout. The RTSP test used **one local synthetic sender** alongside three sample feeds.
 
-| Mode (8 Streams) | Aggregate FPS | Drop Rate | `OnRenderEvent` Avg (P95) | Process CPU (Core / Sys) | vs. Zero-Copy |
-| :--- | :---: | :---: | :---: | :---: | :--- |
-| **NV12 Zero-Copy ON** (`CUDA–D3D12`) | **479.76** | **0.00%** | **0.68 ms (1.15 ms)** | **21.34% (0.89%)** | **Baseline** |
-| **NV12 CPU-Staged** (`enable_zero_copy=0`) | 478.10 | 0.28% | 2.48 ms (3.05 ms) | 63.99% (2.67%) | `3.7×` slower upload · `3.0×` higher CPU |
-| **RGBA CPU-Staged** (`enable_zero_copy=0`) | 406.92 | 14.93% | 7.05 ms (9.69 ms) | 235.83% (9.83%) | `10.4×` slower upload · `11.1×` higher CPU |
+**Endurance remains unverified for `exp.4`.** In an eight-hour run, `exp.3` missed 16,183 of 6,912,000 submissions and reached 1.33 seconds of pixel latency. The new age limit passed a 400 ms render stall test on both graphics APIs. Under load, the player may hide a feed until a fresh picture arrives.
+
+[Measured results and limitations (Korean)](docs/REALTIME-RESULTS.ko.md) · [Reproduction guide (Korean)](docs/REALTIME.ko.md) · [Unity test harness](scripts/Test-Realtime.ps1)
 
 <details>
-<summary>Full 12-run 1080p60 matrix & reproduction commands</summary>
+<summary>Earlier native benchmark · 1, 2, 4 and 8 streams</summary>
+
+This earlier D3D12 test used an RTX 3080 and i9-12900K. Each run fed only 180 frames per stream at 60 FPS, roughly three seconds. It measures native render callbacks outside Unity. See the [benchmark source](native/tests/uzcv_benchmark.cpp) and [package comparison](docs/WINDOWS-REVIEW.md).
 
 | Mode | Streams | Aggregate FPS | Drop Rate | `OnRenderEvent` Avg (P95) | Process CPU (Core / Sys) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
@@ -76,7 +148,7 @@ Measured with [`native/tests/uzcv_benchmark.cpp`](native/tests/uzcv_benchmark.cp
 | | 4 | 239.71 | 0.00% | 2.79 ms (3.43 ms) | 94.68% (3.94%) |
 | | 8 | 406.92 | 14.93% | 7.05 ms (9.69 ms) | 235.83% (9.83%) |
 
-**Reproducing the Benchmark** (after building the native targets — see [Build & Test](#build-and-test) or [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md)):
+After building the [native targets](#build-and-test), run the following commands from the benchmark executable’s directory.
 
 ```powershell
 # NV12 Zero-Copy ON (CUDA-D3D12)
@@ -91,115 +163,43 @@ Measured with [`native/tests/uzcv_benchmark.cpp`](native/tests/uzcv_benchmark.cp
 
 </details>
 
----
+## Backend support
 
-## Quick Start
+| Graphics API | Decoded pixels | Verification |
+| --- | --- | --- |
+| **Windows x64 · D3D12** | CUDA → NV12 on the GPU when NVDEC and Unity use the same compatible adapter. RGBA uses CPU staging. | Unity Player on RTX 3080. Hardware decoding alone does not guarantee zero-copy. |
+| **Windows x64 · D3D11** | CPU staging for both NV12 and RGBA | Unity Player and native WARP readback |
+| Windows · Vulkan | Optional CUDA interop in a separate native build | Native GPU tests on RTX 3080. Unity Vulkan Player testing is pending. |
+| macOS and iOS · Metal | VideoToolbox with `CVMetalTextureCache` | Implementation available. Apple builds and hardware remain unverified. |
 
-### Install on Windows x64
+The Windows package includes D3D12 and D3D11. Direct D3D12VA output needs separate reference surfaces and `libavcodec 62.28.x`. The verified zero-copy path here uses CUDA. The package focuses on video decoding and excludes audio playback, seeking, HLS/DASH, DRM, SRT and HTTPS.
 
-See the [real-time test guide (Korean)](docs/REALTIME.ko.md) for four independent 1080p60 decoder channels, pixel age, drops, reconnects, memory and restart measurements in a Windows Player.
+## Build and test
 
-The [measured results and limits (Korean)](docs/REALTIME-RESULTS.ko.md) cover the eight-hour run that exceeded the loss and latency limits, the new frame age limit and its shorter follow-up tests.
-
-**Installing** — In Unity 6 Package Manager, select **Install package from tarball…** and choose `com.paiams.zerocopy-video-win-x64.tgz`. Keep it in place. Install the [x64 Visual C++ v14 runtime](https://learn.microsoft.com/cpp/windows/latest-supported-vc-redist). You do not need a separate FFmpeg installation or CUDA Toolkit.
-
-**Scope** — Direct3D 12 and 11, H.264 and HEVC, local MP4, HTTP, RTSP, RTP, UDP and RTMP. The package excludes SRT, HTTPS and Vulkan. CUDA–D3D12 needs matching adapters and a compatible driver. The [pinned headers](https://github.com/FFmpeg/nv-codec-headers/tree/c69278340ab1d5559c7d7bf0edf615dc33ddbba7) list Windows driver 551.76 or newer.
-
-**Building from source** — Follow the [online and offline build guide](docs/WINDOWS.md). From a new directory without spaces on Ubuntu 24.04 x64 or WSL, run `bash /path/to/repo/scripts/Build-FFmpeg.sh` with GCC, make, pkgconf, NASM 2.16.01, curl, GnuPG, tar and xz. It fetches and checks the sources and llvm-mingw and verifies the FFmpeg signature. Copy all of `work/sdk` to Windows. Use PowerShell 7.4+, VS 2022 C++ x64, CMake 3.21+ and CTest.
+Follow the [Windows build guide](docs/WINDOWS.md) to prepare the pinned FFmpeg SDK. From the repository root, choose a fresh output directory and run the package and Player checks.
 
 ```powershell
-./scripts/Pack-Windows.ps1 -FFmpegRoot C:/deps/uzcv-ffmpeg -BuildDir build/Windows-x64 -RequireGpu
-./scripts/Test-WindowsPlayer.ps1 -BuildDir build/Windows-x64
+./scripts/Pack-Windows.ps1 -FFmpegRoot C:/deps/uzcv-ffmpeg -BuildDir C:/uzcv/out -RequireGpu
+./scripts/Test-WindowsPlayer.ps1 -BuildDir C:/uzcv/out
 ```
 
-Use a fresh output directory each time. `-RequireGpu` requires real H.264 and HEVC readback from D3D11VA, D3D12VA and CUDA zero-copy. Omit this switch on build machines without those capabilities. Run the separate Player gate on a compatible NVIDIA machine with Unity 6000.0.81f1. The [review record](docs/WINDOWS-REVIEW.md) covers the evidence and open rights questions.
+`-RequireGpu` checks H.264 and HEVC pixel output on D3D11VA, D3D12VA and CUDA. You can omit it on a build machine. Run the Player check on a compatible NVIDIA system with Unity 6000.0.81f1.
 
-### Path A — External SDK Integration (C# / C++ + Custom HLSL Shader)
+<details>
+<summary>Verify the package and test rejected inputs</summary>
 
-The [Custom SDK Adapter](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/README.md) is a template, not a video source. Wire your SDK into [`CustomSdkAdapterExample.cs`](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/CustomSdkAdapterExample.cs). Unregister the callback and wait for outstanding calls before disposing the stream. Refresh the handle on each open.
+Run these checks on your own local build in a VS 2022 Developer PowerShell with Python 3.11+ and PowerShell 7.4+. The [archive check](tests/windows/check_archives.py) compares the tarball, demo, source snapshot, DLL imports and CycloneDX inventory. The [rejection tests](tests/windows/Test-Rejections.ps1) exercise 31 failure cases on copies under the build directory and run the local ABI probe.
 
-#### 1. Managed C# SDK callback (`IntPtr` input)
-
-Submit one complete Annex-B access unit per call, including parameter sets at startup. Use microseconds or `UzcvNative.PtsUnknown`. The native decoder copies the compressed input before returning; zero-copy refers to decoded pixels.
-
-```csharp
-using System;
-using UnityEngine;
-using UnityZeroCopyVideo;
-
-// Create stream on Unity's main thread (OnEnable):
-var stream = new ZeroCopyVideoStream(new UzcvStreamConfig
-{
-    Codec = UzcvCodec.H264,              // or UzcvCodec.HEVC
-    OutputFormat = UzcvOutputFormat.NV12,
-    EnableZeroCopy = 1
-});
-
-// Call from ANY background SDK thread (keep buffer valid until PushPacket returns):
-UzcvResult res = stream.PushPacket(annexBPtr, sizeBytes, ptsUs);
-
-// On Unity's main thread (Update): bind raw R8/RG16 planes + color metadata to your custom shader
-if (stream.TryGetStats(out var stats) && stream.EnsureTextures(stats.Width, stats.Height))
-{
-    targetMaterial.SetTexture("_MainTex", stream.YTexture);
-    targetMaterial.SetTexture("_UVTex", stream.UVTexture);
-    targetMaterial.SetFloat("_ColorSpace", stats.ColorSpace);
-    targetMaterial.SetFloat("_FullRange", stats.FullRange);
-    targetMaterial.SetFloat("_UseNV12", 1f);
-    targetMaterial.EnableKeyword("USE_NV12");
-}
-
-// Once per frame (LateUpdate): trigger native GPU upload on Unity's render thread
-ZeroCopyVideoStream.IssueRenderEvent();
+```powershell
+python -B tests/windows/check_archives.py C:/uzcv/out
+./tests/windows/Test-Rejections.ps1 -BuildDir C:/uzcv/out
 ```
 
-In your custom HLSL shader, include [`NV12Decode.hlsl`](packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl) and sample with `UZCV_SampleNV12(_MainTex, _UVTex, uv, _ColorSpace, _FullRange, true)`.
+</details>
 
-#### 2. Native C++ Direct Push (Bypassing Managed Hop)
+[Native C ABI](native/include/uzcv_api.h) · [C# bindings](packages/com.paiams.zerocopy-video/Runtime/UzcvNative.cs) · [Architecture and native builds (Korean)](docs/ARCHITECTURE.md) · [Windows package review (Korean)](docs/WINDOWS-REVIEW.md)
 
-Link your native SDK bridge against `UnityZeroCopyVideo`, include [`native/include/uzcv_api.h`](native/include/uzcv_api.h), pass `stream.Handle` from C# to C++, and push packets directly from the SDK callback thread:
-
-```cpp
-#include "uzcv_api.h"
-
-int32_t on_sdk_packet(uzcv_stream_t stream, const uint8_t* data, size_t size, int64_t pts_us)
-{
-    return uzcv_push_packet(stream, data, size, pts_us, 0);
-}
-```
-
-### Path B — Four-stream demo
-
-1. Extract `UnityZeroCopyVideo-Windows-test.zip` into a new folder. Keep `UnitySample/` and the `.tgz` side by side. The project references only the local tarball and built-in Unity modules.
-2. Open [`MultiStreamSample.unity`](UnitySample/Assets/Scenes/MultiStreamSample.unity) in Unity 6 on Windows and press **Play**. The scene pushes three Annex-B clips (H.264 NV12, HEVC NV12, H.264 RGBA) and opens one local MP4 (NV12).
-3. Check that all four `Rendered` counters are positive, then choose **Restart All Streams** from the controller component menu on `SampleController` and check again. `Rendered` counts successful submissions, not displayed frames. Expect `Zero-copy off` for RGBA and all Direct3D 11 uploads.
-
-On an RTX 3080, the Unity 6000.0.81f1 Windows Player test checked color and motion in all four rendered quads at startup and after two restarts under Direct3D 11 and 12. All three NV12 streams used CUDA zero-copy on Direct3D 12.
-
----
-
-## Backend Support
-
-| Backend | Platform | Zero-Copy Path | Fallback | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| **Direct3D 12** | Windows x64 | CUDA–D3D12 or conditional D3D12VA | CPU-staged NV12 / RGBA | CUDA–D3D12 tested on RTX 3080 |
-| **Direct3D 11** | Windows x64 | None | CPU-staged NV12 / RGBA | Native WARP NV12 readback, including replacement and restart |
-| **Vulkan** | Windows x64 | CUDA external memory (`VK_KHR_external_memory_win32`) | CPU-staged NV12 / RGBA | 🟡 **CTest-verified** on RTX 3080 · Unity Vulkan Player verification pending (requires `VK_KHR_external_memory_win32` on Unity's logical device) |
-| **Metal** | macOS & iOS | `VideoToolbox` + `CVMetalTextureCache` (NV12) | CPU-staged NV12 / RGBA | 🟠 **Implemented — unverified on hardware** (Windows x64 regression passed; Apple compile & GPU runtime pending) |
-| **Vulkan** | Linux / Android | `DMA-BUF` (`VK_KHR_external_memory_fd`) / `AHardwareBuffer` (`VK_ANDROID_external_memory_android_hardware_buffer`) | CPU-staged NV12 / RGBA | 🗓️ **Planned** (extending the same external-slot interface) |
-
-For full architecture details, D3D12 fence-driven slot retirement, and Vulkan/Metal resource lifecycles, see [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
-
-- **Public C ABI**: [`native/include/uzcv_api.h`](native/include/uzcv_api.h)
-- **UPM C# Runtime**: [`ZeroCopyVideoStream.cs`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoStream.cs), [`ZeroCopyVideoPlayer.cs`](packages/com.paiams.zerocopy-video/Runtime/ZeroCopyVideoPlayer.cs), [`UzcvNative.cs`](packages/com.paiams.zerocopy-video/Runtime/UzcvNative.cs)
-- **Reusable NV12 Shader Include**: [`NV12Decode.hlsl`](packages/com.paiams.zerocopy-video/Runtime/Shaders/NV12Decode.hlsl)
-- **Custom SDK Adapter Sample**: [`Samples~/CustomSdkAdapter/README.md`](packages/com.paiams.zerocopy-video/Samples~/CustomSdkAdapter/README.md)
-
----
-
-## Build and Test
-
-These commands build native binaries, not a Unity package. Run them from the repository root with FFmpeg 8.1 development files (`FFMPEG_ROOT`). The first Windows example leaves CUDA–D3D12 off, unlike the [packaging script](scripts/Pack-Windows.ps1).
+These optional builds produce native libraries. The first Windows example disables CUDA interop.
 
 <details>
 <summary>Windows x64 — CMake, D3D12 / CUDA / Vulkan & CTest</summary>
@@ -248,48 +248,10 @@ See the [Apple build and Unity integration instructions](docs/ARCHITECTURE.md#ap
 
 </details>
 
----
-
-## Roadmap
-
-- [x] Core C++ extraction from `Insta360StreamPlugin` & UPM package skeleton
-- [x] **M1**: Dynamic multi-stream C ABI (`uzcv_api.h`), Windows D3D12VA & CUDA–D3D12 zero-copy, fence-driven slot retirement, and CTest suite
-- [x] **M2**: `libavformat` onboarding adapter (`uzcv_open_url`), Unity 6 C# UPM runtime, `CustomSdkAdapter` sample, `UnitySample/` 4-stream scene, and `uzcv_benchmark`
-- [x] **M3**: Metal zero-copy backend (`VideoToolbox` + `CVMetalTextureCache`) and CPU-staged NV12/RGBA uploads *(Windows x64 regression passed; macOS/iOS build & GPU runtime unverified on Apple hardware)*
-- **M4 — Vulkan Backend**
-  - [x] Stage 1 — CPU-staged multi-stream NV12/RGBA uploads via `vkCmdCopyBufferToImage` (verified on Windows + RTX 3080)
-  - [x] Stage 2 — CUDA external-memory NV12 zero-copy on Windows x64 (CTest-verified on RTX 3080)
-  - [ ] Unity Vulkan Player end-to-end verification with `VK_KHR_external_memory_win32` enabled on Unity's Vulkan device
-  - [ ] Extend the external-slot interface to Linux (`VK_KHR_external_memory_fd` / `DMA-BUF`) and Android (`VK_ANDROID_external_memory_android_hardware_buffer` / `AHardwareBuffer`)
-
----
-
-## Repository Layout
-
-```text
-UnityZeroCopyVideo/
-├── docs/
-│   └── ARCHITECTURE.md                 # Full architecture, slot retirement & build reference
-├── native/
-│   ├── include/uzcv_api.h              # Versioned public C ABI (UZCV_ABI_VERSION 1)
-│   ├── src/                            # StreamManager, StreamDecoder, UrlInputWorker, FrameQueue, RenderAPI
-│   └── tests/                          # C11 ABI, D3D11/12 smoke, Vulkan GPU test, uzcv_benchmark
-├── packages/
-│   └── com.paiams.zerocopy-video/      # Unity UPM package (Unity 6000.0+)
-│       ├── package.json
-│       ├── Runtime/                    # UzcvNative, ZeroCopyVideoStream, ZeroCopyVideoPlayer
-│       │   └── Shaders/                # NV12Decode.hlsl, UnlitNV12.shader
-│       └── Samples~/CustomSdkAdapter/  # Managed C# & native C++ SDK integration sample
-└── UnitySample/                        # Unity 6 demo; requires the native runtime
-    └── Assets/Scenes/MultiStreamSample.unity
-```
-
-Quick links: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) · [`packages/com.paiams.zerocopy-video/`](packages/com.paiams.zerocopy-video/) · [`UnitySample/`](UnitySample/) · [`native/`](native/)
-
----
-
 ## License
 
-- Original code: [MIT](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for the Unity rendering sample MIT notice and the separately marked Unity Companion License headers. [Sample media provenance](UnitySample/SAMPLE_MEDIA.md).
-- Windows package: **FFmpeg 8.1.4 (LGPL-3.0-or-later)**. Find the corresponding source archives and build script inside the tarball at `Documentation~/source/`, with the LGPLv3 and GPLv3 texts and notices in `Documentation~/`.
-- **Shipping a Player?** Unity does not copy this folder automatically. Include notices, licenses and corresponding source in the final distribution and allow replacement with compatible DLLs and debugging of modifications. Review [FFmpeg guidance](https://ffmpeg.org/legal.html) and applicable codec patent terms separately.
+The project’s original code is under the [MIT License](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for the Unity rendering sample, Unity Companion License headers and other dependencies. [Sample clip provenance](UnitySample/SAMPLE_MEDIA.md) documents the test media.
+
+The Windows package uses FFmpeg 8.1.4 under LGPL-3.0-or-later. The tarball contains license texts and notices in `Documentation~/` and corresponding sources and build scripts in `Documentation~/source/`.
+
+**Before shipping a Player**, review the [distribution checklist](THIRD_PARTY_NOTICES.md#when-distributing-a-player) and [FFmpeg guidance](https://ffmpeg.org/legal.html). Unity does not automatically copy these files into your Player. Plan for notices, corresponding source, compatible DLL replacement and debugging of modifications. Review codec patent terms for your target markets.

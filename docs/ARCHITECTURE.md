@@ -1,6 +1,6 @@
 # UnityZeroCopyVideo Architecture & Implementation Guide
 
-`UnityZeroCopyVideo`는 범용 미디어 플레이어가 아닌, 외부 카메라·드론·로봇·커스텀 네트워크 SDK가 전달하는 Raw Annex-B H.264/HEVC 스트림을 Unity GPU 텍스처로 저지연·제로카피 공급하기 위한 **MIT 오픈소스 Unity 6 멀티 스트림 디코더 백엔드(빌딩 블록)**입니다.
+`UnityZeroCopyVideo`는 카메라 SDK나 RTSP로 받은 여러 채널의 H.264·HEVC 영상을 Unity 6 텍스처로 디코딩합니다. Windows 패키지는 Direct3D 12와 Direct3D 11을 포함합니다. [그래픽 API별 검증 범위](../README.ko.md#백엔드-지원-현황)와 [제3자 구성요소별 고지](../THIRD_PARTY_NOTICES.md)를 확인하세요.
 
 ---
 
@@ -30,7 +30,7 @@
 flowchart TB
     subgraph Inputs["Input Paths"]
         A1["Raw Annex-B Push (Primary)<br/>uzcv_push_packet / PushPacket(IntPtr)<br/>(Camera, Drone, Robot, Custom SDK)"]
-        A2["URL / File Onboarding Adapter<br/>uzcv_open_url (libavformat)<br/>(MP4, RTSP, UDP, RTMP)"]
+        A2["URL / File Input<br/>uzcv_open_url (libavformat)<br/>(MP4, HTTP, RTSP, RTP, UDP, RTMP)"]
     end
 
     subgraph Core["Core Native Engine (uzcv_api.h)"]
@@ -81,7 +81,8 @@ flowchart TB
    - D3D12 업로드는 스트림별로 슬롯을 최대 2개까지 할당합니다. GPU 펜스가 완료되면 슬롯과 관련 리소스를 회수합니다. 동일 장치에서 동시에 실행되는 CUDA–D3D12 디코더는 FFmpeg 장치 컨텍스트를 공유합니다. [실시간 검증 안내](REALTIME.ko.md)에 큐 선택, 입력 손상, 재연결과 프레임 지연 측정 방법이 있습니다.
    - CTest는 네이티브 ABI, D3D11 WARP의 NV12 3채널 동시 업로드·교체·재시작 후 Y/UV 픽셀, 실제 D3D12 텍스처 읽기, 펜스 완료 이후 리소스 해제, 제로카피를 요청한 AUTO 디코딩을 검증합니다. `uzcv_smoke_test --require-gpu`는 H.264 및 HEVC로 D3D11VA·D3D12VA·CUDA를 각각 지정하고 실제 백엔드, 제로카피 플래그, D3D12 Y/UV 픽셀을 확인합니다. D3D11 렌더링과 D3D11VA 디코딩은 별개입니다. FFmpeg 8.1에서는 `d3d11va`와 `d3d11va2` 하드웨어 가속을 모두 켜야 `HW_DEVICE_CTX` 방식으로 두 코덱을 사용할 수 있습니다.
 2. **[완료] M2 — `libavformat` 온보딩 어댑터 (`uzcv_open_url`) + Unity 6 UPM C# Runtime + 벤치마크**
-   - `UrlInputWorker`가 MP4 / RTSP / UDP / RTMP / HTTP를 비동기로 열고 H.264/HEVC를 Annex-B로 전달합니다. `UZCV_CODEC_AUTO`는 코덱을 확인한 뒤 디코더를 시작하며, 탐색 가능한 로컬 파일은 패킷 타임스탬프에 맞춰 재생합니다.
+   - `UrlInputWorker`는 H.264·HEVC를 Annex B로 전달합니다. `UZCV_CODEC_AUTO`는 코덱을 확인한 뒤 디코더를 시작합니다. RTSP·RTP·UDP·RTMP는 일시적인 장애가 발생하면 재접속하며, 로컬 파일과 HTTP 입력은 EOF에서 종료합니다.
+   - `MaxLiveFrameAgeMs`를 설정하면 원본 패킷을 디코더에 넣은 시각을 기준으로 변환 전과 렌더 제출 전에 만료된 프레임을 버립니다. `ZeroCopyVideoPlayer`는 이미 제출된 영상도 다음 갱신에서 숨깁니다. 기본값 0에서는 시간 제한이 꺼집니다. [측정 기준과 한계](REALTIME.ko.md#영상이-밀려도-계속-제출될-때)를 참고하세요.
    - UPM `Runtime/`의 `ZeroCopyVideoStream`·`ZeroCopyVideoPlayer`, `Samples~/CustomSdkAdapter`, `UnitySample/` 4스트림 씬, 그리고 RTX 3080 1080p60 멀티 스트림 벤치마크(`uzcv_benchmark`)를 완료했습니다.
 3. **[구현 완료] M3 — Metal 백엔드 (`VideoToolbox` + `CVMetalTextureCache`)**
    - Apple의 `AUTO` 구성은 VideoToolbox를 먼저 시도하고, 초기화에 실패하면 소프트웨어 디코더를 사용합니다.
@@ -102,14 +103,14 @@ Vulkan 백엔드는 Unity가 제공한 커맨드 버퍼에 텍스처 복사를 �
 
 ## 5. 실측 성능 요약 (RTX 3080, 1080p60 H.264)
 
-아래는 이전 성능 기록입니다. [Windows 후보 검증 결과](WINDOWS-REVIEW.md)에 같은 영상으로 측정한 최신 비교를 정리했습니다.
+아래 수치는 Unity 밖에서 채널당 180장씩 약 3초간 실행한 초기 네이티브 벤치마크입니다. [Windows 빌드별 비교](WINDOWS-REVIEW.md)와 [Unity Player의 4채널 측정 및 장시간 시험 결과](REALTIME-RESULTS.ko.md)를 구분해 확인하세요.
 
 `uzcv_benchmark --frames 180 --fps 60` (i9-12900K 16C/24T + NVIDIA GeForce RTX 3080, Driver `32.0.16.2101`, Windows D3D12 + FFmpeg 8.1 LGPL):
 
 - **8스트림 합산 479.76 FPS (NV12 Zero-Copy ON, `CUDA–D3D12`)**: 드롭 **0.00%**, `OnRenderEvent` 평균 **0.68 ms** (P95 **1.15 ms**), 프로세스 CPU **21.34% core** (**0.89% sys**).
 - **비교 (8스트림)**:
-  - NV12 CPU-Staged: 478.10 FPS, 드롭 0.28%, `OnRenderEvent` 2.48 ms (P95 3.05 ms), CPU 63.99% core (2.67% sys) → 제로카피가 업로드 **3.7× 빠르고** CPU **3.0× 절감**
-  - RGBA CPU-Staged: 406.92 FPS, 드롭 14.93%, `OnRenderEvent` 7.05 ms (P95 9.69 ms), CPU 235.83% core (9.83% sys) → 제로카피가 업로드 **10.4× 빠르고** CPU **11.1× 절감**
+  - NV12 CPU 스테이징은 478.10 FPS, 드롭 0.28%, `OnRenderEvent` 평균 2.48 ms (P95 3.05 ms), CPU 63.99% core (2.67% sys)였습니다.
+  - RGBA CPU 스테이징은 406.92 FPS, 드롭 14.93%, `OnRenderEvent` 평균 7.05 ms (P95 9.69 ms), CPU 235.83% core (9.83% sys)였습니다.
 
 1/2/4/8스트림 전체 측정표는 [`README.ko.md`](../README.ko.md) 또는 [`README.md`](../README.md)를 참고하세요.
 
