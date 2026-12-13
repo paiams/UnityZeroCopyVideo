@@ -1,17 +1,17 @@
 <div align="center">
 
-# UnityZeroCopyVideo
+# Zero-Copy Video for Unity
 
 **English** · [한국어](README.ko.md)
 
-[![Unity 6000.0.81f1 tested](https://img.shields.io/badge/Unity-6000.0.81f1-181818?logo=unity&logoColor=white)](UnitySample/ProjectSettings/ProjectVersion.txt)
+[![Unity 6000.0.81f1 tested](https://img.shields.io/badge/Unity-6000.0.81f1-181818)](UnitySample/ProjectSettings/ProjectVersion.txt)
 [![Codecs — H.264 and HEVC](https://img.shields.io/badge/Codecs-H.264%20%7C%20HEVC-007ec6)](#camera-sdk)
 [![Graphics APIs — D3D12, D3D11, Vulkan, Metal](https://img.shields.io/badge/APIs-D3D12%20%7C%20D3D11%20%7C%20Vulkan%20%7C%20Metal-e05d21)](#backend-support)
 [![C ABI v1](https://img.shields.io/badge/C%20ABI-v1-548000)](native/include/uzcv_api.h)
 
 Decode multiple live feeds from camera SDKs or RTSP into [Unity 6 textures](#custom-shaders).
 
-[Quick start](#quick-start) · [Camera SDK](#camera-sdk) · [RTSP](#rtsp) · [4 × 1080p60 test](#benchmarks) · [Backends](#backend-support) · [Build and test](#build-and-test)
+[Quick start](#quick-start) · [Camera SDK](#camera-sdk) · [RTSP](#rtsp) · [4 × 1080p60 test](#benchmarks) · [Backends](#backend-support) · [Build and test](#build-and-test) · [License](#license)
 
 </div>
 
@@ -255,3 +255,7 @@ The project’s original code is under the [MIT License](LICENSE). See [third-pa
 The Windows package uses FFmpeg 8.1.4 under LGPL-3.0-or-later. The tarball contains license texts and notices in `Documentation~/` and corresponding sources and build scripts in `Documentation~/source/`.
 
 **Before shipping a Player**, review the [distribution checklist](THIRD_PARTY_NOTICES.md#when-distributing-a-player) and [FFmpeg guidance](https://ffmpeg.org/legal.html). Unity does not automatically copy these files into your Player. Plan for notices, corresponding source, compatible DLL replacement and debugging of modifications. Review codec patent terms for your target markets.
+
+**Unity code in earlier revisions.** The embedded D3D11 shaders in `6195f26` through `f9a1846` and the D3D12 shaders in `6195f26` came from Unity’s NativeRenderingPlugin. When using older revisions, see the [upstream MIT notice](ThirdPartyLicenses/Unity-NativeRenderingPlugin.txt) and the [Unity Companion License](ThirdPartyLicenses/Unity-Companion.txt) for headers that specify it. Both texts were added in `8c85574`.
+
+This project is independent of Unity Technologies and its affiliates and receives no sponsorship from them. Unity is a trademark or registered trademark of Unity Technologies or its affiliates in the U.S. and elsewhere.

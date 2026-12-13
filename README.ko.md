@@ -1,17 +1,17 @@
 <div align="center">
 
-# UnityZeroCopyVideo
+# Zero-Copy Video for Unity
 
 [English](README.md) · **한국어**
 
-[![Unity 6000.0.81f1 검증](https://img.shields.io/badge/Unity-6000.0.81f1-181818?logo=unity&logoColor=white)](UnitySample/ProjectSettings/ProjectVersion.txt)
+[![Unity 6000.0.81f1 검증](https://img.shields.io/badge/Unity-6000.0.81f1-181818)](UnitySample/ProjectSettings/ProjectVersion.txt)
 [![코덱 — H.264 및 HEVC](https://img.shields.io/badge/Codecs-H.264%20%7C%20HEVC-007ec6)](#카메라-sdk)
 [![그래픽 API — D3D12, D3D11, Vulkan, Metal](https://img.shields.io/badge/APIs-D3D12%20%7C%20D3D11%20%7C%20Vulkan%20%7C%20Metal-e05d21)](#백엔드-지원-현황)
 [![C ABI v1](https://img.shields.io/badge/C%20ABI-v1-548000)](native/include/uzcv_api.h)
 
 카메라 SDK나 RTSP로 받은 여러 채널의 영상을 [Unity 6 텍스처](#커스텀-셰이더)로 실시간 디코딩합니다.
 
-[빠른 시작](#빠른-시작) · [카메라 SDK](#카메라-sdk) · [RTSP](#rtsp) · [4채널 1080p60 실측](#벤치마크) · [백엔드](#백엔드-지원-현황) · [빌드 및 테스트](#빌드-및-테스트)
+[빠른 시작](#빠른-시작) · [카메라 SDK](#카메라-sdk) · [RTSP](#rtsp) · [4채널 1080p60 실측](#벤치마크) · [백엔드](#백엔드-지원-현황) · [빌드 및 테스트](#빌드-및-테스트) · [라이선스](#라이선스)
 
 </div>
 
@@ -255,3 +255,7 @@ cmake --build build/ios --config Release
 Windows 패키지는 FFmpeg 8.1.4를 LGPL-3.0-or-later 조건으로 사용합니다. 설치 파일 안의 `Documentation~/`에 라이선스 전문과 고지가 있고, `Documentation~/source/`에 대응 소스와 빌드 스크립트가 있습니다.
 
 **Player를 배포하기 전에** [배포 점검 사항](THIRD_PARTY_NOTICES.md#when-distributing-a-player)과 [FFmpeg 안내](https://ffmpeg.org/legal.html)를 확인하세요. Unity는 이 자료를 Player에 자동으로 복사하지 않습니다. 고지와 대응 소스 제공, 호환 DLL 교체 및 수정 사항 디버깅을 고려하고 대상 지역의 코덱 특허 조건을 별도로 검토하세요.
+
+**이전 버전의 Unity 코드** — `6195f26`부터 `f9a1846`까지의 D3D11 셰이더와 `6195f26`의 D3D12 셰이더는 Unity의 NativeRenderingPlugin에서 가져왔습니다. 이전 버전을 사용할 때도 [원본 MIT 고지](ThirdPartyLicenses/Unity-NativeRenderingPlugin.txt)와 [Unity Companion License](ThirdPartyLicenses/Unity-Companion.txt)가 명시된 헤더의 조건을 확인하세요. 두 전문은 `8c85574`에서 추가했습니다.
+
+이 프로젝트는 Unity Technologies 및 그 계열사의 후원을 받지 않으며 이들과 제휴 관계가 없습니다. Unity는 미국 및 기타 국가에서 Unity Technologies 또는 그 계열사의 상표 또는 등록 상표입니다.
